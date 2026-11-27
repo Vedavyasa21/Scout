@@ -6,7 +6,7 @@ import asyncio
 import concurrent.futures
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +24,9 @@ from scout.security.policy import (
 
 if TYPE_CHECKING:
     from scout.agent.plan import PlanTracker
+    from scout.memory import MemoryStore
+    from scout.skills import SkillRegistry
+    from scout.tools.routing import CategoryRouting
 
 __all__ = [
     "PermissionDeniedError",
@@ -66,6 +69,9 @@ class ToolContext:
     audit: AuditLedger | None = None
     task_id: str = ""
     plan: PlanTracker | None = None
+    routing: CategoryRouting | None = None
+    memory: MemoryStore | None = None
+    skills: SkillRegistry | None = None
 
     @classmethod
     def from_settings(
@@ -75,6 +81,8 @@ class ToolContext:
         *,
         audit: AuditLedger | None = None,
         task_id: str = "",
+        memory: MemoryStore | None = None,
+        skills: SkillRegistry | None = None,
     ) -> ToolContext:
         return cls(
             settings=settings,
@@ -82,6 +90,8 @@ class ToolContext:
             approver=approver,
             audit=audit,
             task_id=task_id,
+            memory=memory,
+            skills=skills,
         )
 
 
@@ -192,6 +202,7 @@ class Tool:
         requires_confirmation: bool = False,
         timeout: float | None = None,
         tags: tuple[str, ...] = (),
+        category: str | None = None,
     ) -> None:
         self.name = name
         self.description = description
@@ -201,6 +212,13 @@ class Tool:
         self.requires_confirmation = requires_confirmation
         self.timeout = timeout
         self.tags = tags
+        self.category = category
+
+    @property
+    def effective_category(self) -> str:
+        """Explicit category, else the first tag, else `general`."""
+        value = self.category or (self.tags[0] if self.tags else "general")
+        return value.strip().lower()
 
     def spec(self) -> dict[str, Any]:
         return {
@@ -248,8 +266,18 @@ class ToolRegistry:
     def by_tag(self, tag: str) -> list[Tool]:
         return [tool for tool in self.all() if tag in tool.tags]
 
-    def specs(self) -> list[dict[str, Any]]:
-        return [tool.spec() for tool in self.all()]
+    def categories(self) -> dict[str, list[str]]:
+        """Group tool names by their effective category, sorted for stability."""
+        catalog: dict[str, list[str]] = {}
+        for tool in self.all():
+            catalog.setdefault(tool.effective_category, []).append(tool.name)
+        return {name: sorted(catalog[name]) for name in sorted(catalog)}
+
+    def specs(self, categories: Collection[str] | None = None) -> list[dict[str, Any]]:
+        if categories is None:
+            return [tool.spec() for tool in self.all()]
+        wanted = {name.strip().lower() for name in categories}
+        return [tool.spec() for tool in self.all() if tool.effective_category in wanted]
 
     async def execute_async(
         self,
@@ -392,12 +420,38 @@ class ToolRegistry:
 
 def build_registry() -> ToolRegistry:
     """Build the default registry with every built-in tool."""
-    from scout.tools import applications, desktop, filesystem, planning, system
+    from scout.tools import (
+        applications,
+        communication,
+        desktop,
+        dev,
+        editing,
+        filesystem,
+        media,
+        memory_tools,
+        planning,
+        routing,
+        shell,
+        skill_tools,
+        system,
+        web,
+        workspace,
+    )
 
     registry = ToolRegistry()
     system.register(registry)
     filesystem.register(registry)
+    editing.register(registry)
     applications.register(registry)
     desktop.register(registry)
     planning.register(registry)
+    routing.register(registry)
+    memory_tools.register(registry)
+    skill_tools.register(registry)
+    workspace.register(registry)
+    communication.register(registry)
+    shell.register(registry)
+    dev.register(registry)
+    web.register(registry)
+    media.register(registry)
     return registry

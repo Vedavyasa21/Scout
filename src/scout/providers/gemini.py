@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -238,6 +240,12 @@ class GeminiProvider(ModelProvider):
             api_key=api_key,
             http_options=types.HttpOptions(timeout=int(request_timeout * 1000)),
         )
+        # The async SDK client binds its HTTP connection pool to the running
+        # event loop. Agent.run() creates and closes a loop per call, so a
+        # single cached aio client breaks every turn after the first with
+        # "Event loop is closed". Recreate it when the loop changes.
+        self._async_client: Any = None
+        self._async_loop: Any = None
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -302,15 +310,51 @@ class GeminiProvider(ModelProvider):
         )
         return reply
 
+    def _aio_models(self) -> Any:
+        """Return an async models client bound to the current event loop."""
+        loop = asyncio.get_running_loop()
+        if self._async_client is None or self._async_loop is not loop:
+            self._async_client = self._genai.Client(
+                api_key=self._api_key,
+                http_options=self._types.HttpOptions(
+                    timeout=int(self.request_timeout * 1000)
+                ),
+            )
+            self._async_loop = loop
+        return self._async_client.aio.models
+
     def _open_stream(self, contents: Any, config: Any) -> Any:
         """Open a native async stream. Isolated so tests can replace the SDK."""
-        return self._client.aio.models.generate_content_stream(
+        return self._aio_models().generate_content_stream(
             model=self.model,
             contents=contents,
             config=config,
         )
 
     async def stream(
+        self,
+        *,
+        system: str,
+        turns: Sequence[Turn],
+        tools: Sequence[dict[str, Any]],
+    ) -> AsyncIterator[ProviderChunk]:
+        """Stream one reply, then close the loop-bound async client."""
+        try:
+            async for chunk in self._stream_impl(system=system, turns=turns, tools=tools):
+                yield chunk
+        finally:
+            await self._close_async_client()
+
+    async def _close_async_client(self) -> None:
+        client = self._async_client
+        self._async_client = None
+        self._async_loop = None
+        if client is None:
+            return
+        with contextlib.suppress(Exception):
+            await client.aio.aclose()
+
+    async def _stream_impl(
         self,
         *,
         system: str,
@@ -334,6 +378,12 @@ class GeminiProvider(ModelProvider):
 
             try:
                 iterator = self._open_stream(contents, types.GenerateContentConfig(**config_args))
+                # google-genai 1.x/3.x makes `generate_content_stream` an async
+                # method returning an async iterator; older releases returned
+                # the iterator directly. Support both instead of silently
+                # failing every streaming turn.
+                if inspect.isawaitable(iterator):
+                    iterator = await iterator
                 async for chunk in iterator:
                     delta, chunk_calls, chunk_parts, finish = _extract_stream_chunk(chunk)
                     if finish:

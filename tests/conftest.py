@@ -24,6 +24,8 @@ def settings(workspace: Path, tmp_path: Path) -> Settings:
         allowed_apps=["notepad", "calc"],
         log_file=tmp_path / "scout-test.log",
         audit_file=tmp_path / "audit.jsonl",
+        memory_file=tmp_path / "memory.db",
+        skills_dir=tmp_path / "skills",
         max_tool_steps=4,
         full_access=False,
     )

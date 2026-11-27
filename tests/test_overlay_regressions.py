@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -18,6 +20,7 @@ from scout.desktop.overlay import AgentWorker, ScoutOverlayWindow
 from scout.events import Event, EventType
 from scout.providers import AssistantTurn, ModelProvider, ProviderReply, ToolCall, UserTurn
 from scout.tools import build_registry
+from scout.voice import Recording, VoiceError
 
 
 def test_stream_renderer_writes_deltas_live() -> None:
@@ -121,14 +124,124 @@ def test_overlay_forwards_model_chunks_to_the_hud(qt_app, settings) -> None:
     window.close()
 
 
+def test_overlay_view_modes_switch_cleanly(qt_app, settings) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+
+    expected = {
+        "compact": (352, 88),
+        "drawer": (352, 136),
+        "expanded": (372, 362),
+        "orbit": (372, 362),
+    }
+    for mode, (width, height) in expected.items():
+        window.set_view_mode(mode)
+        assert window.view_mode == mode
+        assert (window.width(), window.height()) == (width, height)
+        assert window.compact_widget.isHidden() is (mode not in {"compact", "drawer"})
+        assert window.drawer_widget.isHidden() is (mode != "drawer")
+        assert window.expanded_widget.isHidden() is (mode != "expanded")
+        assert window.orbit_widget.isHidden() is (mode != "orbit")
+
+    labels = [node[0] for node in window.orbit_canvas.nodes]
+    assert labels == ["Files", "Desktop", "Web", "Apps", "System"]
+    assert "Terminal" not in labels
+    assert "Approvals enabled" in window.orbit_desc_lbl.text()
+
+    window.close()
+
+
+def test_ui_state_signal_updates_the_interface(qt_app, settings) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+
+    window.sig_ui_state.emit("speaking", "")
+    qt_app.processEvents()
+
+    assert window.state == "speaking"
+    assert "Speaking" in window.status_lbl.text()
+    window.close()
+
+
+def test_speaking_state_lasts_until_tts_finishes(qt_app, settings, monkeypatch) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    window.settings = settings.model_copy(update={"speak_replies": True})
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_speak(_settings, _text) -> bool:
+        started.set()
+        release.wait(2.0)
+        return True
+
+    monkeypatch.setattr("scout.desktop.overlay.speak_reply", fake_speak)
+    window._on_worker_finished("title", "answer", 0.2, [])
+
+    assert started.wait(2.0)
+    assert window.state == "speaking"
+
+    release.set()
+    for _ in range(100):
+        qt_app.processEvents()
+        if window.state == "success":
+            break
+        time.sleep(0.01)
+
+    assert window.state == "success"
+    window.close()
+
+
+def test_typed_text_is_kept_while_a_run_is_active(qt_app, settings, monkeypatch) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    monkeypatch.setattr(window.worker, "isRunning", lambda: True)
+    window.set_view_mode("drawer")
+    window.input_entry.setText("do not lose this")
+
+    window._on_entry_submit()
+
+    assert window.input_entry.text() == "do not lose this"
+    window.close()
+
+
+def test_voice_worker_reports_errors_through_a_signal(qt_app, settings, monkeypatch) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    monkeypatch.setattr(
+        "scout.desktop.overlay.record_wav",
+        lambda **_kwargs: Recording(wav=b"RIFFfake", duration=0.5),
+    )
+
+    def boom(*_args, **_kwargs):
+        raise VoiceError("microphone unavailable")
+
+    monkeypatch.setattr("scout.desktop.overlay.transcribe_recording", boom)
+    errors: list[tuple] = []
+    window.sig_ui_error.connect(lambda *args: errors.append(args))
+
+    window._voice_record_worker(window._stop_epoch)
+    qt_app.processEvents()
+
+    assert errors == [("Voice Error", "microphone unavailable")]
+    window.close()
+
+
 def test_completion_handler_records_a_real_assistant_turn(qt_app) -> None:
     summary_calls: list[tuple] = []
     stub = SimpleNamespace(
         history=[],
         worker=SimpleNamespace(request_text="hello"),
         wake_listener=None,
+        settings=SimpleNamespace(speak_replies=False),
+        _speech_epoch=0,
         _set_state=lambda *_args: None,
-        _settle_timer=SimpleNamespace(start=lambda *_args: None),
+        _settle_timer=SimpleNamespace(start=lambda *_args: None, stop=lambda: None),
         geometry=lambda: None,
         summary_win=SimpleNamespace(
             show_summary=lambda *args, **kwargs: summary_calls.append((args, kwargs))

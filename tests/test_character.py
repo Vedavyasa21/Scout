@@ -77,6 +77,27 @@ def test_each_state_paints_the_character(qt_app, state) -> None:
     assert image.pixelColor(122, 218).alpha() > 0
 
 
+def _frame_bytes(character: ScoutCharacterWidget) -> bytes:
+    image = character.grab().toImage()
+    return bytes(image.constBits().asstring(image.sizeInBytes()))
+
+
+def test_animation_frames_actually_change(qt_app) -> None:
+    character = ScoutCharacterWidget()
+    character.set_state("working")
+    character.advance(0.1)
+    first = _frame_bytes(character)
+    character.advance(0.2)
+    second = _frame_bytes(character)
+
+    character.set_state("idle")
+    character.advance(0.1)
+    idle = _frame_bytes(character)
+
+    assert first != second, "the working animation must move between frames"
+    assert first != idle, "different states must draw different poses"
+
+
 def test_companion_forwards_state(qt_app) -> None:
     companion = ScoutCompanionWindow()
     companion.set_state("working", "open_file")

@@ -25,6 +25,7 @@ from scout.config import Settings
 from scout.control import EMERGENCY_STOP
 from scout.events import EventBus, EventType
 from scout.logging import get_logger
+from scout.memory import MemoryStore
 from scout.providers import (
     AssistantTurn,
     ModelProvider,
@@ -36,7 +37,9 @@ from scout.providers import (
     UserTurn,
 )
 from scout.security.audit import AuditLedger
+from scout.skills import SkillRegistry
 from scout.tools import Approver, ToolContext, ToolRegistry
+from scout.tools.routing import CategoryRouting
 
 logger = get_logger("agent")
 
@@ -88,9 +91,28 @@ class Agent:
         self.provider = provider
         self.registry = registry
         self.settings = settings
-        self.context = ToolContext.from_settings(settings, approver)
+        self.skills = (
+            SkillRegistry.load(settings.resolved_skills_dir)
+            if settings.skills_enabled
+            else SkillRegistry()
+        )
+        self.memory: MemoryStore | None = None
+        if settings.memory_enabled:
+            try:
+                self.memory = MemoryStore(settings.resolved_memory_file)
+            except Exception as exc:  # a broken store must not disable the agent
+                logger.warning("durable memory unavailable: %s", exc)
+        self.context = ToolContext.from_settings(
+            settings, approver, memory=self.memory, skills=self.skills
+        )
         self.hooks = hooks or AgentHooks()
-        self.system_prompt = system_prompt or build_system_prompt(settings, registry.all())
+        self.session_id = uuid.uuid4().hex[:12]
+        self.system_prompt = system_prompt or build_system_prompt(
+            settings,
+            registry.all(),
+            categories=registry.categories(),
+            skills=self.skills.prompt_section(),
+        )
         self.max_steps = settings.max_tool_steps
         self._max_calls = self.max_steps * MAX_CALLS_PER_ROUND
         self.bus = bus
@@ -146,8 +168,26 @@ class Agent:
         token = cancel or CancellationToken()
         EMERGENCY_STOP.register(token)
         plan = PlanTracker()
-        context = replace(self.context, audit=self.audit, task_id=task_id, plan=plan)
+        routing = CategoryRouting(self.registry, enabled=self.settings.category_routing)
+        context = replace(
+            self.context,
+            audit=self.audit,
+            task_id=task_id,
+            plan=plan,
+            routing=routing,
+        )
         last_plan_revision = 0
+        memory_note = ""
+        if self.memory is not None and self.settings.memory_recall_limit > 0:
+            try:
+                memory_note = self.memory.context_note(
+                    message, limit=self.settings.memory_recall_limit
+                )
+            except Exception as exc:  # recall is best-effort
+                logger.warning("memory recall failed: %s", exc)
+        run_prompt = (
+            f"{self.system_prompt}\n\n{memory_note}" if memory_note else self.system_prompt
+        )
 
         def emit(event_type: EventType, **data: object) -> None:
             if events is not None:
@@ -176,6 +216,8 @@ class Agent:
                     step=step,
                     cancel=token,
                     emit=emit,
+                    system=run_prompt,
+                    tools=routing.visible_specs(),
                 )
                 model_ms += step_ms
                 turns.append(
@@ -229,6 +271,11 @@ class Agent:
                         tools_ok=sum(1 for s in steps if s.ok),
                         tools_failed=sum(1 for s in steps if not s.ok),
                     )
+                    if self.memory is not None:
+                        try:
+                            self.memory.record_exchange(self.session_id, message, text)
+                        except Exception as exc:  # persistence is best-effort
+                            logger.warning("could not record the exchange: %s", exc)
                     return AgentResult(
                         text=text,
                         completed=True,
@@ -453,6 +500,8 @@ class Agent:
         step: int,
         cancel: CancellationToken | None,
         emit,
+        system: str,
+        tools: Sequence[dict[str, object]],
     ) -> tuple[ProviderReply, int]:
         """Consume a provider stream, emit deltas and assemble one reply."""
         text_parts: list[str] = []
@@ -462,9 +511,9 @@ class Agent:
         started = time.perf_counter()
 
         async for chunk in self.provider.stream(
-            system=self.system_prompt,
+            system=system,
             turns=turns,
-            tools=self.registry.specs(),
+            tools=tools,
         ):
             if cancel is not None:
                 cancel.raise_if_cancelled()

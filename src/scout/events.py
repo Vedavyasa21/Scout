@@ -41,6 +41,7 @@ class EventType(StrEnum):
     AGENT_ERROR = "agent_error"
     AGENT_CANCELLED = "agent_cancelled"
     AGENT_LIMIT = "agent_limit"
+    PROACTIVE_ALERT = "proactive_alert"
 
 
 @dataclass(frozen=True)

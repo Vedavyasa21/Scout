@@ -218,6 +218,49 @@ def test_stream_emits_text_deltas_and_a_final_raw_turn(monkeypatch) -> None:
     assert chunks[-1].finish_reason == "STOP"
 
 
+def test_async_client_is_recreated_for_each_event_loop(monkeypatch) -> None:
+    provider = GeminiProvider(model="m", api_key="k")
+    part = genai_types.Part(text="hi")
+    loops: list = []
+
+    class FakeModels:
+        async def generate_content_stream(self, **_kwargs):
+            return FakeStream([_stream_chunk([part])])
+
+    class FakeAio:
+        models = FakeModels()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            loops.append(asyncio.get_running_loop())
+            self.aio = FakeAio()
+
+    monkeypatch.setattr(provider, "_genai", SimpleNamespace(Client=FakeClient))
+
+    first = _collect(provider)
+    second = _collect(provider)
+
+    assert len(loops) == 2
+    assert loops[0] is not loops[1]
+    assert [chunk.text for chunk in first] == ["hi", ""]
+    assert [chunk.text for chunk in second] == ["hi", ""]
+
+
+def test_stream_awaits_the_async_sdk_iterator(monkeypatch) -> None:
+    """google-genai 1.x/3.x returns an awaitable that resolves to an iterator."""
+    provider = GeminiProvider(model="m", api_key="k")
+    part = genai_types.Part(text="hey")
+
+    async def open_stream(_contents, _config):
+        return FakeStream([_stream_chunk([part])])
+
+    monkeypatch.setattr(provider, "_open_stream", lambda contents, config: open_stream(contents, config))
+
+    chunks = _collect(provider)
+
+    assert [chunk.text for chunk in chunks] == ["hey", ""]
+
+
 def test_stream_surfaces_tool_calls(monkeypatch) -> None:
     provider = GeminiProvider(model="m", api_key="k")
     call = genai_types.Part(

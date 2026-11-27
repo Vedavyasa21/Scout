@@ -23,6 +23,12 @@ DEFAULT_ALLOWED_APPS: tuple[str, ...] = (
     "mspaint",
     "explorer",
     "code",
+    # Browsers are low-risk launches. Websites should still use open_url, but
+    # allowlisting the common browsers keeps a direct request from dead-ending.
+    "msedge",
+    "chrome",
+    "firefox",
+    "brave",
     "gnome-calculator",
     "xdg-open",
     "gedit",
@@ -61,13 +67,23 @@ class Settings(BaseSettings):
 
     provider: str = "gemini"
     api_key: str = ""
+
+    # Groq: optional fast cloud brain and/or hosted Whisper transcription.
+    # SCOUT_STT_PROVIDER=auto uses Groq for listening when a key is present,
+    # otherwise the primary provider. "groq" forces it; "gemini" disables it.
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
+    groq_stt_model: str = "whisper-large-v3-turbo"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    stt_provider: str = "auto"
     # Flash-lite answers tool-call turns in ~1s; larger Flash models take 9-70s.
     model: str = "gemini-3.5-flash-lite"
-    # -1 leaves the provider default. 0 disables thinking on models that allow it.
+    # -1 leaves the provider default. 0 disables thinking on models that allow it
+    # (3.5 flash-lite rejects 0 and costs an extra retry, so leave it at -1).
     thinking_budget: int = Field(default=-1, ge=-1, le=32768)
-    # Cheaper than a numeric budget and supported by Gemini 3.5 flash-lite.
-    # Empty string leaves the provider default.
-    thinking_level: str = "minimal"
+    # Empty uses the provider default, which measured fastest on 3.5 flash-lite.
+    # Set minimal/low/medium/high to request explicit thinking.
+    thinking_level: str = ""
 
     max_tool_steps: int = Field(default=8, ge=1, le=40)
     tool_timeout: float = Field(default=60.0, gt=0, le=600)
@@ -108,6 +124,65 @@ class Settings(BaseSettings):
     # Cloud wake-word audio is opt-in; hotkey/custom local detectors still work.
     wake_cloud_fallback: bool = False
 
+    # Hybrid brain: keep working when the cloud is unreachable.
+    fallback_provider: str = ""  # "ollama" enables the local fallback
+    ollama_url: str = "http://localhost:11434"
+    # Empty means "use the first model already installed in Ollama". Scout
+    # never downloads a model.
+    ollama_model: str = ""
+    connectivity_check_seconds: float = Field(default=30.0, ge=5, le=3600)
+    connectivity_host: str = "generativelanguage.googleapis.com"
+    connectivity_port: int = Field(default=443, ge=1, le=65535)
+
+    # One dispatcher per category keeps the tool list small on every turn.
+    category_routing: bool = True
+
+    # Two-tier memory: session turns live in process, durable notes in SQLite.
+    memory_enabled: bool = True
+    memory_file: Path | None = None
+    memory_recall_limit: int = Field(default=4, ge=0, le=20)
+
+    # Reusable markdown skills (frontmatter + instructions).
+    skills_enabled: bool = True
+    skills_dir: Path | None = None
+
+    # Google Workspace through a deployed Apps Script web app (no OAuth server).
+    google_script_url: str = ""
+    google_script_token: str = ""
+
+    # Protected command execution: empty means the built-in developer allowlist.
+    # A single "*" entry allows any program on PATH (explicit opt-in).
+    shell_allowed_commands: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    shell_timeout: float = Field(default=120.0, gt=0, le=600)
+
+    # Image generation reuses the Gemini key; the model is configurable because
+    # image-capable model names change between releases.
+    image_model: str = "gemini-2.5-flash-image"
+
+    # Spoken replies use the OS speech engine; off by default.
+    speak_replies: bool = False
+    speech_rate: int = Field(default=0, ge=-10, le=10)
+
+    # Optional cloud voice API for both transcription and speech. Empty URL
+    # keeps the local path (Gemini audio input + OS speech engine). The default
+    # routes follow the OpenAI-compatible /audio/transcriptions and /audio/speech
+    # contract; both are configurable for a service with different paths.
+    voice_api_url: str = ""
+    voice_api_key: str = ""
+    voice_api_voice: str = ""
+    voice_api_tts_model: str = ""
+    voice_api_stt_model: str = ""
+    voice_api_stt_path: str = "/audio/transcriptions"
+    voice_api_tts_path: str = "/audio/speech"
+    voice_api_timeout: float = Field(default=30.0, gt=0, le=180)
+
+    # Proactive background monitor: opt-in, deterministic keyword watch.
+    monitor_enabled: bool = False
+    monitor_interval: float = Field(default=30.0, ge=5, le=3600)
+    monitor_keywords: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    monitor_threshold: int = Field(default=8, ge=1, le=10)
+    monitor_ocr: bool = True
+
     log_level: str = "INFO"
     log_file: Path | None = None
 
@@ -118,6 +193,8 @@ class Settings(BaseSettings):
         "auto_approve_tools",
         "egress_allowlist",
         "screenshot_blocked_titles",
+        "monitor_keywords",
+        "shell_allowed_commands",
         mode="before",
     )
     @classmethod
@@ -132,6 +209,24 @@ class Settings(BaseSettings):
         if level not in allowed:
             raise ValueError(f"thinking_level must be one of {sorted(allowed)}")
         return level
+
+    @field_validator("fallback_provider")
+    @classmethod
+    def _check_fallback(cls, value: str) -> str:
+        provider = value.strip().lower()
+        allowed = {"", "ollama"}
+        if provider not in allowed:
+            raise ValueError(f"fallback_provider must be one of {sorted(allowed)}")
+        return provider
+
+    @field_validator("stt_provider")
+    @classmethod
+    def _check_stt_provider(cls, value: str) -> str:
+        provider = value.strip().lower()
+        allowed = {"auto", "groq", "gemini"}
+        if provider not in allowed:
+            raise ValueError(f"stt_provider must be one of {sorted(allowed)}")
+        return provider
 
     @field_validator("log_level")
     @classmethod
@@ -184,8 +279,30 @@ class Settings(BaseSettings):
         return self.data_dir / "audit.jsonl"
 
     @property
+    def resolved_memory_file(self) -> Path:
+        """SQLite store for durable notes and conversation recall."""
+        if self.memory_file:
+            return self.memory_file.expanduser()
+        return self.data_dir / "memory.db"
+
+    @property
+    def resolved_skills_dir(self) -> Path:
+        """Bundled skills first, then the per-user skills directory."""
+        if self.skills_dir:
+            return self.skills_dir.expanduser()
+        bundled = Path(__file__).resolve().parents[3] / "skills"
+        if bundled.is_dir():
+            return bundled
+        return self.data_dir / "skills"
+
+    @property
     def transcription_model(self) -> str:
         return self.voice_model.strip() or self.model
+
+    @property
+    def groq_key(self) -> str:
+        """Groq's own key. Never reuse the Gemini key for a different vendor."""
+        return self.groq_api_key.strip()
 
     def require_api_key(self) -> str:
         if not self.api_key.strip():

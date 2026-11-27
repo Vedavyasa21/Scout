@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import time
 
 import typer
 from rich.table import Table
@@ -35,7 +36,8 @@ from scout.providers import ModelProvider, ProviderError, Turn, UserTurn, create
 from scout.security.audit import AuditLedger
 from scout.security.policy import AllowAllApprover
 from scout.tools import build_registry
-from scout.voice import VoiceError, record_wav, transcribe_wav
+from scout.voice import VoiceError, record_wav
+from scout.voice.service import speak_reply, transcribe_recording
 
 app = typer.Typer(
     name="scout",
@@ -47,6 +49,17 @@ app = typer.Typer(
 )
 
 MAX_HISTORY_TURNS = 40
+
+
+def _transcription_label(settings: Settings) -> str:
+    """Human-readable engine name for `scout config`."""
+    if settings.voice_api_url.strip():
+        return "voice API"
+    if settings.provider.strip().lower() == "groq":
+        return f"groq ({settings.groq_stt_model})"
+    if settings.stt_provider != "gemini" and settings.groq_key:
+        return f"groq ({settings.groq_stt_model}) → {settings.provider} fallback"
+    return f"{settings.provider} ({settings.transcription_model})"
 
 
 def _fail(message: str) -> None:
@@ -84,7 +97,10 @@ def _load(*, prompt_for_key: bool = True) -> Settings:
     except ConfigurationError as exc:
         _fail(str(exc))
     configure_logging(settings)
-    if prompt_for_key and not settings.api_key.strip():
+    provider = settings.provider.strip().lower()
+    # Groq and Ollama do not use the Gemini key. A Groq-only install must not be
+    # forced through the Gemini onboarding prompt.
+    if prompt_for_key and not settings.api_key.strip() and provider not in {"ollama", "groq"}:
         settings = _prompt_for_key(settings)
     return settings
 
@@ -114,6 +130,14 @@ def _build_agent(settings: Settings, hooks: AgentHooks) -> tuple[Agent, ModelPro
         approver=approver,
     )
     return agent, provider
+
+
+def _speak_if_enabled(settings: Settings, text: str) -> None:
+    """Speak the final answer with the configured engine when opted in."""
+    if not settings.speak_replies:
+        return
+    if not speak_reply(settings, text):
+        console.print("[dim]speech engine unavailable[/dim]")
 
 
 def _trim_history(turns: list[Turn]) -> list[Turn]:
@@ -175,6 +199,7 @@ def ask(
             model_ms=result.model_ms,
             tools=result.succeeded_tools,
         )
+    _speak_if_enabled(settings, result.text)
     if not result.completed:
         raise typer.Exit(1)
 
@@ -233,9 +258,34 @@ def status() -> None:
     table = Table(title=f"scout v{__version__}", header_style="bold cyan", show_header=False)
     table.add_column("key", style="bold")
     table.add_column("value")
+    from scout.skills import SkillRegistry
+
     table.add_row("provider", settings.provider)
     table.add_row("model", settings.model)
+    table.add_row(
+        "offline fallback",
+        f"{settings.fallback_provider} "
+        f"({settings.ollama_model or 'first installed model'})"
+        if settings.fallback_provider
+        else "[dim]disabled[/dim]",
+    )
     table.add_row("api key", "configured" if settings.api_key.strip() else "[red]missing[/red]")
+    table.add_row(
+        "memory",
+        f"{settings.resolved_memory_file}" if settings.memory_enabled else "[dim]disabled[/dim]",
+    )
+    table.add_row(
+        "skills",
+        str(len(SkillRegistry.load(settings.resolved_skills_dir)))
+        if settings.skills_enabled
+        else "[dim]disabled[/dim]",
+    )
+    table.add_row(
+        "workspace bridge",
+        "[green]configured[/green]"
+        if settings.google_script_url.strip()
+        else "[dim]not configured[/dim]",
+    )
     table.add_row("tools", str(len(registry)))
     table.add_row("step limit", str(settings.max_tool_steps))
     table.add_row(
@@ -297,6 +347,26 @@ def show_config() -> None:
     rows = {
         "provider": settings.provider,
         "model": settings.model,
+        "groq model": settings.groq_model,
+        "transcription": _transcription_label(settings),
+        "groq STT model": settings.groq_stt_model,
+        "groq key": "configured" if settings.groq_key else "none",
+        "offline fallback": settings.fallback_provider or "disabled",
+        "ollama url": settings.ollama_url,
+        "ollama model": settings.ollama_model or "auto (first installed)",
+        "category routing": "enabled" if settings.category_routing else "disabled",
+        "memory": str(settings.resolved_memory_file)
+        if settings.memory_enabled
+        else "disabled",
+        "skills dir": str(settings.resolved_skills_dir)
+        if settings.skills_enabled
+        else "disabled",
+        "workspace bridge": "configured" if settings.google_script_url.strip() else "missing",
+        "spoken replies": "enabled" if settings.speak_replies else "disabled",
+        "voice api": settings.voice_api_url or "not configured (Gemini + OS voice)",
+        "voice api voice": settings.voice_api_voice or "provider default",
+        "voice api key": "configured" if settings.voice_api_key.strip() else "none",
+        "monitor": "enabled" if settings.monitor_enabled else "disabled",
         "api key": "configured" if settings.api_key.strip() else "[red]missing[/red]",
         "user config": str(global_env_file()),
         "full access": "enabled" if settings.full_access else "disabled",
@@ -312,6 +382,10 @@ def show_config() -> None:
         "denied tools": ", ".join(settings.denied_tools) or "none",
         "auto-approved tools": ", ".join(settings.auto_approve_tools) or "none",
         "egress allowlist": ", ".join(settings.egress_allowlist) or "any http(s) host",
+        "shell allowlist": ", ".join(settings.shell_allowed_commands)
+        or "built-in developer set",
+        "shell timeout (s)": str(settings.shell_timeout),
+        "image model": settings.image_model,
         "workspaces": "\n".join(str(w) for w in settings.workspaces),
         "allowed apps": ", ".join(sorted(settings.allowed_apps)),
     }
@@ -363,7 +437,7 @@ def voice() -> None:
             continue
 
         try:
-            text = transcribe_wav(provider, recording)
+            text = transcribe_recording(settings, provider, recording)
         except ProviderError as exc:
             render_error(str(exc))
             continue
@@ -393,6 +467,7 @@ def voice() -> None:
                 model_ms=result.model_ms,
                 tools=result.succeeded_tools,
             )
+        _speak_if_enabled(settings, result.text)
 
 
 @app.command()
@@ -467,6 +542,165 @@ def enable(
         _fail(str(exc))
     except Exception as exc:
         _fail(f"Could not open assistant mode: {exc}")
+
+
+@app.command()
+def memory(
+    limit: int = typer.Option(10, "--limit", min=1, max=50, help="Recent notes to show."),
+) -> None:
+    """Show memory statistics and the most recent durable notes."""
+    settings = _load(prompt_for_key=False)
+    if not settings.memory_enabled:
+        _fail("Memory is disabled. Set SCOUT_MEMORY_ENABLED=true to use it.")
+    from scout.memory import MemoryStore
+
+    store = MemoryStore(settings.resolved_memory_file)
+    stats = store.stats()
+    console.print(
+        f"[bold]{stats['memories']}[/bold] notes · "
+        f"[bold]{stats['exchanges']}[/bold] conversations · "
+        f"[dim]{settings.resolved_memory_file}[/dim]"
+    )
+    notes = store.recent(limit=limit)
+    if not notes:
+        console.print("[dim]No durable notes yet. Ask Scout to remember something.[/dim]")
+        return
+    table = Table(title="recent memory", header_style="bold cyan")
+    table.add_column("id", justify="right")
+    table.add_column("kind")
+    table.add_column("note", overflow="fold")
+    table.add_column("saved")
+    for note in notes:
+        table.add_row(
+            str(note["id"]),
+            str(note["kind"]),
+            str(note["text"])[:160],
+            str(note["created_at"])[:16],
+        )
+    console.print(table)
+
+
+@app.command()
+def remember(
+    text: str = typer.Argument(..., help="The note, preference or fact to keep."),
+    kind: str = typer.Option("note", "--kind", help="note, preference, fact or task."),
+    tags: str = typer.Option("", "--tags", help="Comma-separated keywords."),
+) -> None:
+    """Save a durable note directly from the shell."""
+    settings = _load(prompt_for_key=False)
+    if not settings.memory_enabled:
+        _fail("Memory is disabled. Set SCOUT_MEMORY_ENABLED=true to use it.")
+    from scout.memory import MemoryStore
+
+    try:
+        saved = MemoryStore(settings.resolved_memory_file).remember(
+            text, kind=kind, tags=tags
+        )
+    except Exception as exc:
+        _fail(str(exc))
+    verb = "Updated" if saved["duplicate"] else "Saved"
+    console.print(f"[green]{verb}[/green] memory #{saved['id']} · [dim]{saved['text'][:120]}[/dim]")
+
+
+@app.command()
+def recall(
+    query: str = typer.Argument(..., help="Words to search for."),
+    limit: int = typer.Option(5, "--limit", min=1, max=20),
+) -> None:
+    """Search durable notes and past conversations."""
+    settings = _load(prompt_for_key=False)
+    if not settings.memory_enabled:
+        _fail("Memory is disabled. Set SCOUT_MEMORY_ENABLED=true to use it.")
+    from scout.memory import MemoryStore
+
+    store = MemoryStore(settings.resolved_memory_file)
+    notes = store.search(query, limit=limit)
+    conversations = store.search_exchanges(query, limit=min(limit, 3))
+    if not notes and not conversations:
+        console.print(f"[dim]No memories matched '{query}'.[/dim]")
+        return
+    if notes:
+        table = Table(title="matching notes", header_style="bold cyan")
+        table.add_column("id", justify="right")
+        table.add_column("kind")
+        table.add_column("note", overflow="fold")
+        for note in notes:
+            table.add_row(str(note["id"]), str(note["kind"]), str(note["text"])[:200])
+        console.print(table)
+    for exchange in conversations:
+        console.print(
+            f"[dim]{str(exchange['created_at'])[:16]}[/dim] "
+            f"[bold]you[/bold] {str(exchange['user_text'])[:120]}"
+        )
+        console.print(f"  [cyan]scout[/cyan] {str(exchange['assistant_text'])[:200]}")
+
+
+@app.command()
+def skills() -> None:
+    """List installed markdown skills."""
+    settings = _load(prompt_for_key=False)
+    from scout.skills import SkillRegistry
+
+    registry = SkillRegistry.load(settings.resolved_skills_dir)
+    if not len(registry):
+        console.print(
+            f"[dim]No skills found in {settings.resolved_skills_dir}. "
+            "Add a markdown file with name/description frontmatter.[/dim]"
+        )
+        return
+    table = Table(title="scout skills", header_style="bold cyan")
+    table.add_column("name", style="bold")
+    table.add_column("description", overflow="fold")
+    table.add_column("path", overflow="fold")
+    for skill in registry.all():
+        table.add_row(skill.name, skill.description, str(skill.path))
+    console.print(table)
+
+
+@app.command()
+def workspace() -> None:
+    """Check the configured Google Workspace Apps Script bridge."""
+    settings = _load(prompt_for_key=False)
+    from scout.integrations.google.apps_script import WorkspaceError, bridge_from_settings
+
+    try:
+        result = bridge_from_settings(settings).call("ping")
+    except WorkspaceError as exc:
+        _fail(str(exc))
+    console.print(f"[green]Workspace bridge is reachable.[/green] [dim]{result}[/dim]")
+
+
+@app.command()
+def monitor() -> None:
+    """Watch the screen for configured keywords and print proactive alerts."""
+    settings = _load(prompt_for_key=False)
+    if not settings.monitor_keywords:
+        _fail(
+            "No watched keywords. Set SCOUT_MONITOR_KEYWORDS (comma-separated), "
+            "for example SCOUT_MONITOR_KEYWORDS=error,failed,build."
+        )
+    from scout.monitor import BackgroundMonitor
+
+    watcher = BackgroundMonitor.from_settings(settings)
+    console.print(
+        f"[bold cyan]Background monitor[/bold cyan] [dim]· every {settings.monitor_interval:.0f}s "
+        f"· watching {', '.join(watcher.keywords)} · Ctrl+C to stop[/dim]"
+    )
+
+    def on_alert(alert) -> None:
+        console.print(
+            f"\n[bold yellow]⚡ {alert.title}[/bold yellow] "
+            f"[dim](importance {alert.importance}/10 · {alert.reason})[/dim]\n{alert.text}"
+        )
+        _speak_if_enabled(settings, alert.text)
+
+    watcher.start(on_alert)
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        watcher.stop()
+        console.print("[dim]monitor stopped[/dim]")
 
 
 @app.command()

@@ -52,6 +52,19 @@ def test_launch_of_disallowed_app_is_refused(settings) -> None:
     assert "allowlist" in (result.error or "")
 
 
+def test_default_allowlist_includes_common_browsers() -> None:
+    from scout.config import DEFAULT_ALLOWED_APPS
+
+    assert {"msedge", "chrome", "firefox", "brave"} <= set(DEFAULT_ALLOWED_APPS)
+
+
+def test_browser_allowlist_error_points_to_open_url(settings) -> None:
+    settings.allowed_apps = ["notepad"]
+    result = launch_application({"application": "msedge"}, ToolContext.from_settings(settings))
+    assert not result.ok
+    assert "open_url" in (result.error or "")
+
+
 def test_installed_probe_for_disallowed_app(settings) -> None:
     result = is_application_installed({"application": "evil"}, ToolContext.from_settings(settings))
     assert result.ok

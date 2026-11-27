@@ -24,7 +24,26 @@ _WINDOWS_FALLBACKS: dict[str, tuple[str, ...]] = {
     "control": (r"{system32}\control.exe",),
     "cmd": (r"{system32}\cmd.exe",),
     "powershell": (r"{system32}\WindowsPowerShell\v1.0\powershell.exe",),
+    "msedge": (
+        r"{programfiles_x86}\Microsoft\Edge\Application\msedge.exe",
+        r"{programfiles}\Microsoft\Edge\Application\msedge.exe",
+    ),
+    "chrome": (
+        r"{programfiles}\Google\Chrome\Application\chrome.exe",
+        r"{programfiles_x86}\Google\Chrome\Application\chrome.exe",
+        r"{localappdata}\Google\Chrome\Application\chrome.exe",
+    ),
+    "firefox": (
+        r"{programfiles}\Mozilla Firefox\firefox.exe",
+        r"{programfiles_x86}\Mozilla Firefox\firefox.exe",
+    ),
+    "brave": (
+        r"{programfiles}\BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"{programfiles_x86}\BraveSoftware\Brave-Browser\Application\brave.exe",
+    ),
 }
+
+_BROWSER_NAMES = {"msedge", "edge", "chrome", "firefox", "brave", "opera", "vivaldi"}
 
 
 class AppNotAllowedError(PermissionError):
@@ -70,6 +89,13 @@ def resolve_application(app: str, allowlist: list[str]) -> Path:
         variables = {
             "system32": str(windows_root / "System32"),
             "windows": str(windows_root),
+            "programfiles": os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+            "programfiles_x86": os.environ.get(
+                "PROGRAMFILES(X86)", r"C:\Program Files (x86)"
+            ),
+            "localappdata": os.environ.get(
+                "LOCALAPPDATA", str(Path.home() / "AppData" / "Local")
+            ),
         }
         for template in _WINDOWS_FALLBACKS.get(_normalise(entry), ()):
             path = Path(template.format(**variables))
@@ -100,7 +126,10 @@ def launch_application(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         path = resolve_application(app, ctx.settings.allowed_apps)
         _start_detached(path)
     except AppNotAllowedError as exc:
-        return ToolResult(ok=False, error=str(exc))
+        message = str(exc)
+        if _normalise(app) in _BROWSER_NAMES:
+            message += " To open a website, call open_url with the full URL instead."
+        return ToolResult(ok=False, error=message)
     except AppNotFoundError as exc:
         return ToolResult(ok=False, error=str(exc))
     except OSError as exc:
@@ -190,8 +219,9 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="launch_application",
             description=(
-                "Launch an application that appears on Scout's allowlist, "
-                "for example 'notepad', 'calc' or 'code'."
+                "Launch a local application that appears on Scout's allowlist, for "
+                "example 'notepad', 'calc' or 'code'. Do not use this for websites: "
+                "call open_url with the URL instead."
             ),
             parameters={
                 "type": "object",

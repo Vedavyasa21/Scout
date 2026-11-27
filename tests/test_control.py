@@ -155,6 +155,7 @@ def test_overlay_stop_cancels_tokens_and_pending_approval(
     )
     stub = SimpleNamespace(
         _stop_epoch=0,
+        _speech_epoch=0,
         approver=SimpleNamespace(cancel_pending=lambda: pending.append(True)),
         worker=SimpleNamespace(isRunning=lambda: False),
         _set_state=lambda *_args: None,

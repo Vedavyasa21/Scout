@@ -7,7 +7,7 @@ Features:
 - Reference Image 3: Expanded Assistant HUD with 4 framing reticles, holographic 3D glowing sphere,
   animated white flowing sine wave, and bottom dock (Keyboard, Glowing Mic, Capabilities).
 - Reference Image 1: Capabilities Orbit view with concentric orbital rings, central compass disc,
-  and 5 capability squircle tiles (Files 📁, Code </>, Web 🌐, Apps ⊞, Terminal >_).
+  and 5 capability squircle tiles (Files, Desktop, Web, Apps, System).
 - Executive Summary Card: Properly shaped floating card with anti-aliased rounded corners,
   tool chips, formatted typography, copy-to-clipboard, and quick-action chips.
 - Mobile-Assistant Wake: Saying "Hey Scout" or pressing Ctrl+Alt+S immediately brings the HUD
@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import json
+import logging
 import math
 import os
 import sys
@@ -83,8 +84,8 @@ from scout.voice import (
     VoiceError,
     WakeWordListener,
     record_wav,
-    transcribe_wav,
 )
+from scout.voice.service import speak_reply, transcribe_recording, transcription_provider
 
 # Visual Constants
 CARD_BG = "#ffffff"
@@ -96,6 +97,8 @@ WAVE_PURPLE = "#8b5cf6"
 ACCENT_BLUE = "#3b82f6"
 RETICLE_COLOR = "#a5b4fc"
 ORBIT_RING_COLOR = "#e0e7ff"
+
+logger = logging.getLogger("scout.overlay")
 
 ASSETS_DIR = Path(__file__).resolve().parent
 ICON_PNG_PATH = ASSETS_DIR / "scout_icon.png"
@@ -166,6 +169,10 @@ class WaveformWidget(QWidget):
             elif self.state == "acting":
                 wave = 0.5 + 0.5 * math.sin(now * 2.8 - i * 0.6)
                 bh = max(4.0, min(20.0, 18.0 * wave))
+            elif self.state == "speaking":
+                wave = 0.5 + 0.5 * math.sin(now * 4.2 + i * 0.9)
+                flutter = 0.15 * math.cos(now * 6.5 + i * 1.4)
+                bh = max(4.0, min(22.0, 20.0 * wave * env + flutter * 6.0))
             else:
                 wave = 0.5 + 0.5 * math.sin(now * 1.0 + i * 0.4)
                 bh = max(3.0, min(10.0, 7.0 * env * (0.8 + 0.2 * wave)))
@@ -241,13 +248,13 @@ class OrbitWidget(QWidget):
         self.logo_pixmap = logo_pixmap
         self.selected_node = ""
 
-        # 5 Capabilities
+        # 5 capability groups that actually exist in the tool registry.
         self.nodes = [
-            ("Files", -math.pi / 2, "📁", "Read, write & search local files"),
-            ("Code", -math.pi / 2 + 2 * math.pi / 5, "</>", "Run commands, test scripts & debug"),
-            ("Web", -math.pi / 2 + 4 * math.pi / 5, "🌐", "Google search & web browser automation"),
-            ("Apps", -math.pi / 2 + 6 * math.pi / 5, "⊞", "Launch & control Windows applications"),
-            ("Terminal", -math.pi / 2 + 8 * math.pi / 5, ">_", "PowerShell & CLI tool automation"),
+            ("Files", -math.pi / 2, "📁", "Search, list & read workspace files"),
+            ("Desktop", -math.pi / 2 + 2 * math.pi / 5, "🖥", "Windows, OCR, screenshots & input"),
+            ("Web", -math.pi / 2 + 4 * math.pi / 5, "🌐", "Open websites & run web searches"),
+            ("Apps", -math.pi / 2 + 6 * math.pi / 5, "⊞", "Launch allowlisted applications"),
+            ("System", -math.pi / 2 + 8 * math.pi / 5, "📊", "CPU, memory, disk & processes"),
         ]
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -634,6 +641,13 @@ class ScoutOverlayWindow(QWidget):
     """Master Scout Overlay with 4 reference views, wake-word pop-up, and flawless edges."""
 
     sig_agent_chunk = pyqtSignal(str)
+    sig_proactive = pyqtSignal(str, str)
+    # Background threads must never touch widgets directly. These queued
+    # signals are the only path from the voice worker / agent hooks to the UI.
+    sig_ui_state = pyqtSignal(str, str)
+    sig_ui_error = pyqtSignal(str, str)
+    sig_agent_request = pyqtSignal(str, int)
+    sig_speech_done = pyqtSignal(int)
 
     def __init__(
         self,
@@ -673,6 +687,8 @@ class ScoutOverlayWindow(QWidget):
         self._stream_buffer = ""
         # Incremented by Stop so voice work started before the stop is discarded.
         self._stop_epoch = 0
+        # Invalidates a late TTS completion when a newer run or stop happens.
+        self._speech_epoch = 0
 
         # Approver & Agent: confirmations are shown in the overlay by default.
         self.approver = OverlayApprover(self)
@@ -685,13 +701,19 @@ class ScoutOverlayWindow(QWidget):
             registry=build_registry(),
             settings=settings,
             hooks=AgentHooks(
-                on_model_call=lambda _step: self._on_agent_model_call(),
-                on_tool_start=lambda call: self._on_agent_tool_start(call.name),
+                on_model_call=lambda _step: self.sig_ui_state.emit("thinking", ""),
+                on_tool_start=lambda call: self.sig_ui_state.emit("acting", call.name),
                 on_model_chunk=self.sig_agent_chunk.emit,
             ),
             approver=self.approver,
         )
         self.sig_agent_chunk.connect(self._on_agent_chunk, Qt.ConnectionType.QueuedConnection)
+        self.sig_ui_state.connect(self._set_state, Qt.ConnectionType.QueuedConnection)
+        self.sig_ui_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
+        self.sig_agent_request.connect(
+            self._on_voice_request, Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_speech_done.connect(self._on_speech_done, Qt.ConnectionType.QueuedConnection)
 
         # Agent background worker thread
         self.worker = AgentWorker(self.agent, self)
@@ -745,10 +767,25 @@ class ScoutOverlayWindow(QWidget):
             with contextlib.suppress(Exception):
                 self.wake_listener = WakeWordListener(
                     self.wake_and_listen,
-                    provider=self.provider,
+                    provider=transcription_provider(self.settings, self.provider),
                     local_only=not self.settings.wake_cloud_fallback,
                 )
                 self.wake_listener.start()
+
+        # Opt-in proactive monitor. It samples on its own daemon thread and
+        # reports through a queued signal, so screen OCR never blocks the UI.
+        self.monitor = None
+        if settings.monitor_enabled and settings.monitor_keywords:
+            with contextlib.suppress(Exception):
+                from scout.monitor import BackgroundMonitor
+
+                self.sig_proactive.connect(
+                    self._on_proactive_alert, Qt.ConnectionType.QueuedConnection
+                )
+                self.monitor = BackgroundMonitor.from_settings(settings)
+                self.monitor.start(
+                    lambda alert: self.sig_proactive.emit(alert.title, alert.text)
+                )
 
         if auto_listen:
             QTimer.singleShot(400, self.wake_and_listen)
@@ -1125,7 +1162,8 @@ class ScoutOverlayWindow(QWidget):
         orb_layout.addWidget(self.orbit_canvas, alignment=Qt.AlignmentFlag.AlignCenter)
 
         # Description banner
-        self.orbit_desc_lbl = QLabel("5 Capabilities Active · Full Desktop Access")
+        access = "Full access" if self.settings.full_access else "Approvals enabled"
+        self.orbit_desc_lbl = QLabel(f"5 Capability Groups · {access}")
         self.orbit_desc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.orbit_desc_lbl.setStyleSheet("""
             background-color: #f8fafc;
@@ -1216,6 +1254,9 @@ class ScoutOverlayWindow(QWidget):
         """Start microphone recording and pass to agent."""
         if self.worker.isRunning():
             return
+        if self.state == "speaking":
+            # Recording now would capture Scout's own voice.
+            return
         self._settle_timer.stop()
         if self.wake_listener:
             self.wake_listener.pause()
@@ -1232,37 +1273,49 @@ class ScoutOverlayWindow(QWidget):
             if epoch != self._stop_epoch:
                 return
             if recording is None:
-                self._set_state("idle", "")
+                self.sig_ui_state.emit("idle", "")
                 if self.wake_listener:
                     self.wake_listener.resume()
                 return
 
-            self._set_state("thinking", "")
-            text = transcribe_wav(self.provider, recording)
+            self.sig_ui_state.emit("thinking", "")
+            text = transcribe_recording(self.settings, self.provider, recording)
             if epoch != self._stop_epoch:
                 return
-            self._start_agent_request(text)
+            self.sig_agent_request.emit(text, epoch)
         except VoiceError as exc:
             if epoch == self._stop_epoch:
-                self._on_worker_error("Voice Error", str(exc))
+                self.sig_ui_error.emit("Voice Error", str(exc))
         except ProviderError as exc:
             if epoch == self._stop_epoch:
-                self._on_worker_error("Transcription Error", str(exc))
+                self.sig_ui_error.emit("Transcription Error", str(exc))
         except Exception as exc:
             if epoch == self._stop_epoch:
-                self._on_worker_error("Error", str(exc))
+                self.sig_ui_error.emit("Error", str(exc))
 
     def _on_entry_submit(self) -> None:
         query = self.input_entry.text().strip()
         if not query:
             return
+        if self.worker.isRunning():
+            # Keep the text in the box instead of silently dropping it while a
+            # previous run is still working.
+            return
         self.input_entry.clear()
         self.set_view_mode("compact")
         self._start_agent_request(query)
 
+    def _on_voice_request(self, text: str, epoch: int) -> None:
+        """Accept a transcribed request only if Stop has not intervened."""
+        if epoch != self._stop_epoch:
+            return
+        self._start_agent_request(text)
+
     def _start_agent_request(self, text: str) -> None:
         if self.worker.isRunning():
             return
+        # A new request outranks any sentence still being spoken.
+        self._speech_epoch += 1
         self._settle_timer.stop()
         self._stream_buffer = ""
         if self.wake_listener:
@@ -1270,12 +1323,6 @@ class ScoutOverlayWindow(QWidget):
         self._set_state("thinking", "")
         self.worker.set_request(text, self.history)
         self.worker.start()
-
-    def _on_agent_model_call(self) -> None:
-        self._set_state("thinking", "")
-
-    def _on_agent_tool_start(self, tool_name: str) -> None:
-        self._set_state("acting", tool_name)
 
     def _on_agent_chunk(self, text: str) -> None:
         """Render streamed model text in the HUD without stealing focus."""
@@ -1357,6 +1404,7 @@ class ScoutOverlayWindow(QWidget):
     def emergency_stop(self) -> None:
         """Cancel the active run, dismiss approvals and discard pending voice."""
         self._stop_epoch += 1
+        self._speech_epoch += 1
         EMERGENCY_STOP.stop_all()
         self.approver.cancel_pending()
         running = self.worker.isRunning()
@@ -1386,8 +1434,6 @@ class ScoutOverlayWindow(QWidget):
         self, title: str, text: str, duration_s: float, tools: list[str]
     ) -> None:
         self._stream_buffer = ""
-        self._set_state("success", "")
-        self._settle_timer.start(2200)
         if self.wake_listener:
             self.wake_listener.resume()
 
@@ -1399,6 +1445,53 @@ class ScoutOverlayWindow(QWidget):
         # Pop up properly shaped executive summary card!
         anchor = self.geometry()
         self.summary_win.show_summary(title, text, error=False, anchor_rect=anchor)
+
+        if self.settings.speak_replies and text.strip():
+            # Keep the character in its speaking animation until playback ends.
+            self._settle_timer.stop()
+            self._set_state("speaking", "")
+            self._speech_epoch += 1
+            epoch = self._speech_epoch
+            threading.Thread(
+                target=self._speak_worker,
+                args=(text, epoch),
+                daemon=True,
+            ).start()
+        else:
+            self._set_state("success", "")
+            self._settle_timer.start(2200)
+
+    def _speak_worker(self, text: str, epoch: int) -> None:
+        """Synthesize off the GUI thread, then hand control back by signal."""
+        try:
+            speak_reply(self.settings, text)
+        except Exception:  # a voice failure must never escape the thread
+            logger.exception("spoken reply failed")
+        finally:
+            self.sig_speech_done.emit(epoch)
+
+    def _on_speech_done(self, epoch: int) -> None:
+        if epoch != self._speech_epoch:
+            return
+        self._set_state("success", "")
+        self._settle_timer.start(2200)
+
+    def _on_proactive_alert(self, title: str, text: str) -> None:
+        """Show a monitor alert in the tray and speak it when enabled."""
+        with contextlib.suppress(Exception):
+            self.tray.showMessage(
+                title,
+                text,
+                QSystemTrayIcon.MessageIcon.Information,
+                8000,
+            )
+        settings = getattr(self, "settings", None)
+        if settings is not None and settings.speak_replies:
+            threading.Thread(
+                target=speak_reply,
+                args=(settings, text),
+                daemon=True,
+            ).start()
 
     def _on_worker_error(self, title: str, message: str) -> None:
         self._stream_buffer = ""
@@ -1421,6 +1514,8 @@ class ScoutOverlayWindow(QWidget):
             msg = "Thinking…"
         elif state == "acting":
             msg = f"Running {detail}…" if detail else "Working…"
+        elif state == "speaking":
+            msg = "Speaking…"
         elif state == "success":
             msg = "Done"
         elif state == "error":
@@ -1610,6 +1705,10 @@ class ScoutOverlayWindow(QWidget):
         if self.wake_listener:
             with contextlib.suppress(Exception):
                 self.wake_listener.stop()
+        monitor = getattr(self, "monitor", None)
+        if monitor is not None:
+            with contextlib.suppress(Exception):
+                monitor.stop()
         if hasattr(self, "tray") and self.tray:
             self.tray.hide()
         if hasattr(self, "summary_win"):

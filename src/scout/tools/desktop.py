@@ -689,14 +689,19 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="open_url",
-            description="Open an http/https URL in the default browser.",
+            description=(
+                "Open any website (YouTube, Gmail, docs, a search result) in the "
+                "default browser. Use this for every web URL instead of launching a "
+                "browser application or suggesting a shell command."
+            ),
             parameters=_schema(
                 {"url": {"type": "string", "minLength": 8, "maxLength": 2000}},
                 ["url"],
             ),
             permission=PermissionLevel.LOW_RISK,
             handler=open_url,
-            tags=("desktop",),
+            tags=("web", "desktop"),
+            category="web",
         )
     )
     registry.register(
@@ -709,7 +714,8 @@ def register(registry: ToolRegistry) -> None:
             ),
             permission=PermissionLevel.LOW_RISK,
             handler=search_web,
-            tags=("desktop",),
+            tags=("web", "desktop"),
+            category="web",
         )
     )
     registry.register(

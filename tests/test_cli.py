@@ -119,6 +119,16 @@ def test_ask_runs_tools(patched, monkeypatch) -> None:
     assert "System inspected" in result.output
 
 
+def test_groq_only_install_does_not_prompt_for_a_gemini_key(patched, monkeypatch) -> None:
+    patched.api_key = ""
+    patched.provider = "groq"
+    patched.groq_api_key = "gsk_own_key"
+    monkeypatch.setattr(cli, "create_provider", lambda _s: FakeProvider([]))
+    result = runner.invoke(cli.app, ["ask", "hi"])
+    assert result.exit_code == 0
+    assert "Gemini API key" not in result.output
+
+
 def test_ask_missing_api_key_exits_1(patched, monkeypatch) -> None:
     patched.api_key = ""
     result = runner.invoke(cli.app, ["ask", "hi"])

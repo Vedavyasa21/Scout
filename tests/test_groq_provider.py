@@ -1,0 +1,219 @@
+"""Groq: OpenAI-compatible turns, tool calls, Whisper upload and key safety."""
+
+from __future__ import annotations
+
+import io
+import json
+from urllib.error import HTTPError
+
+import pytest
+
+from scout.config import MissingCredentialError
+from scout.providers import (
+    AssistantTurn,
+    ProviderError,
+    ToolCall,
+    ToolTurn,
+    UserTurn,
+    create_provider,
+)
+from scout.providers.groq import GroqProvider, _to_messages
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, content_type: str = "application/json") -> None:
+        self._body = body
+        self.headers = {"Content-Type": content_type}
+
+    def read(self, amount: int = -1) -> bytes:
+        return self._body if amount < 0 else self._body[:amount]
+
+    def __enter__(self) -> FakeResponse:
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+def _provider() -> GroqProvider:
+    return GroqProvider(
+        model="llama-test",
+        api_key="gsk_super_secret",
+        stt_model="whisper-large-v3-turbo",
+    )
+
+
+def test_turns_become_openai_messages_with_stable_tool_ids() -> None:
+    messages = _to_messages(
+        "system prompt",
+        [
+            UserTurn("check the os"),
+            AssistantTurn(
+                text=None,
+                tool_calls=[ToolCall(name="get_os_info", arguments={}, call_id="call_1")],
+            ),
+            ToolTurn(call_id="call_1", name="get_os_info", payload={"ok": True}),
+            AssistantTurn(text="All good."),
+        ],
+    )
+    assert messages[0] == {"role": "system", "content": "system prompt"}
+    assert messages[1] == {"role": "user", "content": "check the os"}
+    assistant = messages[2]
+    assert assistant["tool_calls"][0]["id"] == "call_1"
+    assert assistant["tool_calls"][0]["function"]["name"] == "get_os_info"
+    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {}
+    assert messages[3]["role"] == "tool"
+    assert messages[3]["tool_call_id"] == "call_1"
+    assert json.loads(messages[3]["content"]) == {"ok": True}
+    assert messages[4] == {"role": "assistant", "content": "All good."}
+
+
+def test_empty_tool_call_ids_are_filled_in() -> None:
+    messages = _to_messages(
+        "s",
+        [
+            AssistantTurn(tool_calls=[ToolCall(name="t", arguments={}, call_id="")]),
+            ToolTurn(call_id="", name="t", payload={"ok": True}),
+        ],
+    )
+    assert messages[1]["tool_calls"][0]["id"] == "scout_call_1"
+    assert messages[2]["tool_call_id"] == "scout_call_1"
+
+
+def test_complete_posts_tools_and_parses_a_tool_call(monkeypatch) -> None:
+    seen: dict = {}
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["auth"] = dict(request.header_items()).get("Authorization")
+        seen["payload"] = json.loads(request.data.decode())
+        return FakeResponse(
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Let me check.",
+                                "tool_calls": [
+                                    {
+                                        "id": "c9",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_os_info",
+                                            "arguments": '{"x": 1}',
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ]
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr("scout.providers.groq.urlopen", fake_urlopen)
+    reply = _provider().complete(
+        system="sys",
+        turns=[UserTurn("hi")],
+        tools=[
+            {
+                "name": "get_os_info",
+                "description": "os",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+    )
+    assert reply.text == "Let me check."
+    assert reply.tool_calls[0].name == "get_os_info"
+    assert reply.tool_calls[0].arguments == {"x": 1}
+    assert reply.tool_calls[0].call_id == "c9"
+    assert seen["url"] == "https://api.groq.com/openai/v1/chat/completions"
+    assert seen["auth"] == "Bearer gsk_super_secret"
+    assert seen["payload"]["model"] == "llama-test"
+    assert seen["payload"]["tools"][0]["function"]["name"] == "get_os_info"
+    assert seen["payload"]["tool_choice"] == "auto"
+
+
+def test_transcribe_uploads_wav_as_multipart(monkeypatch) -> None:
+    seen: dict = {}
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["body"] = request.data
+        return FakeResponse(b'{"text": "  open   notepad "}')
+
+    monkeypatch.setattr("scout.providers.groq.urlopen", fake_urlopen)
+    assert _provider().transcribe_audio(b"RIFFfake") == "open notepad"
+    assert seen["url"] == "https://api.groq.com/openai/v1/audio/transcriptions"
+    assert b'filename="audio.wav"' in seen["body"]
+    assert b"whisper-large-v3-turbo" in seen["body"]
+    assert b"RIFFfake" in seen["body"]
+
+
+def test_transcribe_empty_response_is_an_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "scout.providers.groq.urlopen",
+        lambda request, timeout: FakeResponse(b'{"text": "  "}'),
+    )
+    with pytest.raises(ProviderError, match="No speech"):
+        _provider().transcribe_audio(b"RIFF")
+
+
+def test_http_error_redacts_the_key(monkeypatch) -> None:
+    def fail(request, timeout):
+        raise HTTPError(
+            request.full_url,
+            401,
+            "Unauthorized",
+            {},
+            io.BytesIO(b"invalid api key gsk_super_secret"),
+        )
+
+    monkeypatch.setattr("scout.providers.groq.urlopen", fail)
+    with pytest.raises(ProviderError) as excinfo:
+        _provider().complete(system="s", turns=[UserTurn("hi")], tools=[])
+    message = str(excinfo.value)
+    assert "HTTP 401" in message
+    assert "gsk_super_secret" not in message
+    assert "redacted" in message
+
+
+def test_empty_choices_is_an_error(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "scout.providers.groq.urlopen",
+        lambda request, timeout: FakeResponse(b'{"choices": []}'),
+    )
+    with pytest.raises(ProviderError, match="no choices"):
+        _provider().complete(system="s", turns=[UserTurn("hi")], tools=[])
+
+
+def test_factory_builds_groq_and_requires_its_own_key(settings) -> None:
+    configured = settings.model_copy(
+        update={"provider": "groq", "groq_api_key": "gsk_own_key"}
+    )
+    provider = create_provider(configured)
+    assert provider.name == "groq"
+    assert provider.stt_model == configured.groq_stt_model
+
+    missing = settings.model_copy(
+        update={"provider": "groq", "groq_api_key": "", "api_key": "gemini-key"}
+    )
+    with pytest.raises(MissingCredentialError, match="SCOUT_GROQ_API_KEY"):
+        create_provider(missing)
+
+
+def test_doctor_reports_the_transcription_engine(settings) -> None:
+    from scout.cli.doctor import OK, WARN, _check_transcription
+
+    native = _check_transcription(settings)
+    assert native.status == OK
+    assert "gemini" in native.detail.lower()
+
+    groq = settings.model_copy(update={"groq_api_key": "gsk"})
+    check = _check_transcription(groq)
+    assert check.status == OK
+    assert "Groq" in check.detail
+
+    forced_without_key = settings.model_copy(update={"stt_provider": "groq"})
+    assert _check_transcription(forced_without_key).status == WARN
