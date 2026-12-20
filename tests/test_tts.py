@@ -23,3 +23,38 @@ def test_posix_engine_is_used_off_windows(monkeypatch) -> None:
     monkeypatch.setattr(tts, "_speak_command", lambda text, rate: text == "hello")
     assert tts.speak("hello") is True
     assert tts.speak("different") is False
+
+
+def test_prepare_speech_text_cleans_markdown_and_urls() -> None:
+    raw = (
+        "## Summary\n"
+        "- Check **config** in `src/app.py`.\n"
+        "- Visit [the docs](https://example.com/guide) or https://github.com/org/repo\n"
+        "```python\nprint('secret')\n```"
+    )
+    cleaned = tts.prepare_speech_text(raw)
+    assert "**" not in cleaned
+    assert "`" not in cleaned
+    assert "https://" not in cleaned
+    assert "the docs" in cleaned
+    assert "github.com" in cleaned
+    assert "code snippet omitted" in cleaned
+
+
+def test_prepare_speech_text_truncates_at_sentence_boundary() -> None:
+    text = "First sentence is complete. " + ("word " * 80)
+    short = tts.prepare_speech_text(text, max_chars=60)
+    assert len(short) <= 60
+    assert short.endswith("complete.") or not short.endswith(" ")
+
+
+def test_speak_passes_voice_when_specified(monkeypatch) -> None:
+    calls: list[tuple[str, int, str]] = []
+    monkeypatch.setattr(tts.os, "name", "nt")
+    monkeypatch.setattr(
+        tts,
+        "_speak_windows",
+        lambda text, rate, voice="": calls.append((text, rate, voice)) or True,
+    )
+    assert tts.speak("Hello there", rate=1, voice="Zira") is True
+    assert calls == [("Hello there", 1, "Zira")]

@@ -65,9 +65,7 @@ def _to_ollama_tools(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             "function": {
                 "name": spec["name"],
                 "description": spec.get("description", ""),
-                "parameters": spec.get(
-                    "parameters", {"type": "object", "properties": {}}
-                ),
+                "parameters": spec.get("parameters", {"type": "object", "properties": {}}),
             },
         }
         for spec in tools
@@ -117,8 +115,7 @@ class OllamaProvider(ModelProvider):
                 data = json.loads(response.read().decode("utf-8", errors="replace"))
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             raise ProviderError(
-                f"Ollama is not reachable at {self.base_url}. Start it with `ollama serve`. "
-                f"({exc})"
+                f"Ollama is not reachable at {self.base_url}. Start it with `ollama serve`. ({exc})"
             ) from exc
         return [
             str(item.get("name") or item.get("model") or "").strip()
@@ -135,8 +132,7 @@ class OllamaProvider(ModelProvider):
         models = self.installed_models()
         if not models:
             raise ProviderError(
-                "No Ollama model is installed. Pull one first; Scout will not download "
-                "one for you."
+                "No Ollama model is installed. Pull one first; Scout will not download one for you."
             )
         self._resolved_model = models[0]
         return self._resolved_model
@@ -183,8 +179,7 @@ class OllamaProvider(ModelProvider):
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise ProviderError(
-                f"Ollama is not reachable at {self.base_url}. Start it with `ollama serve`. "
-                f"({exc})"
+                f"Ollama is not reachable at {self.base_url}. Start it with `ollama serve`. ({exc})"
             ) from exc
 
         try:

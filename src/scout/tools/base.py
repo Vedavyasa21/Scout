@@ -422,6 +422,7 @@ def build_registry() -> ToolRegistry:
     """Build the default registry with every built-in tool."""
     from scout.tools import (
         applications,
+        browser,
         communication,
         desktop,
         dev,
@@ -453,5 +454,6 @@ def build_registry() -> ToolRegistry:
     shell.register(registry)
     dev.register(registry)
     web.register(registry)
+    browser.register(registry)
     media.register(registry)
     return registry

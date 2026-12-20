@@ -106,9 +106,7 @@ def ensure_public_url(url: str) -> str:
         raise UnsafeUrlError(f"Could not resolve host '{host}'.")
     for address in addresses:
         if not _is_public(address):
-            raise UnsafeUrlError(
-                f"'{host}' resolves to the private address {address}; refused."
-            )
+            raise UnsafeUrlError(f"'{host}' resolves to the private address {address}; refused.")
     return url
 
 

@@ -14,7 +14,7 @@ def test_defaults_use_home_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings(api_key="k")
     assert settings.workspaces == [Path.home().resolve()]
     assert settings.provider == "gemini"
-    assert settings.max_tool_steps == 8
+    assert settings.max_tool_steps == 24
 
 
 def test_csv_lists_are_parsed(workspace: Path) -> None:

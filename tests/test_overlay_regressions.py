@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 
@@ -120,36 +121,84 @@ def test_overlay_forwards_model_chunks_to_the_hud(qt_app, settings) -> None:
     qt_app.processEvents()
 
     assert window._stream_buffer == "Hello world"
-    assert "Hello world" in window.hud_subtitle.text()
+    assert "Hello world" in window.panel.answer_lbl.text()
     window.close()
 
 
-def test_overlay_view_modes_switch_cleanly(qt_app, settings) -> None:
+def test_panel_opens_on_screen_and_returns_to_the_pill(qt_app, settings) -> None:
     window = ScoutOverlayWindow(
         settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
     )
+    area = qt_app.primaryScreen().availableGeometry()
+    window.move(area.right() - window.width(), area.bottom() - window.height())
+    pill_size = window.size()
 
-    expected = {
-        "compact": (352, 88),
-        "drawer": (352, 136),
-        "expanded": (372, 362),
-        "orbit": (372, 362),
-    }
-    for mode, (width, height) in expected.items():
+    for mode in ("expanded", "drawer"):
         window.set_view_mode(mode)
-        assert window.view_mode == mode
-        assert (window.width(), window.height()) == (width, height)
-        assert window.compact_widget.isHidden() is (mode not in {"compact", "drawer"})
-        assert window.drawer_widget.isHidden() is (mode != "drawer")
-        assert window.expanded_widget.isHidden() is (mode != "expanded")
-        assert window.orbit_widget.isHidden() is (mode != "orbit")
+        assert not window.panel.isHidden() and window.pill.isHidden()
+        assert area.contains(window.geometry())  # grows up and left from the corner
 
-    labels = [node[0] for node in window.orbit_canvas.nodes]
-    assert labels == ["Files", "Desktop", "Web", "Apps", "System"]
-    assert "Terminal" not in labels
-    assert "Approvals enabled" in window.orbit_desc_lbl.text()
+    window.panel.start_task("open notepad")
+    window._on_tool_start(ToolCall("launch_app", {"name": "notepad"}))
+    window._on_tool_start(ToolCall("use_category", {"category": "desktop"}))  # not shown
+    qt_app.processEvents()
+    assert len(window.panel._steps) == 1
+    window.panel.set_answer("word " * 2000)
+    assert area.contains(window.geometry())
 
+    window.set_view_mode("compact")
+    assert window.panel.isHidden() and window.size() == pill_size
     window.close()
+
+
+def test_overheard_speech_is_dropped_and_does_not_extend_listening(qt_app, settings) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    window._conversation = True
+    window.worker.request_text = "Salam Aya. Salam Alex."
+    window._on_worker_finished("title", "[Ignore].", 0.2, [])
+    assert window.history == [] and window.panel.answer == ""
+    assert not window._conv_timer.isActive()
+
+    window._on_worker_finished("title", "Opened Chrome.", 0.2, [])
+    assert window.panel.answer == "Opened Chrome." and window._conv_timer.isActive()
+    window.close()
+
+
+def test_provider_json_is_never_shown_to_the_user() -> None:
+    from scout.desktop.overlay import plain_error
+
+    assert "{" not in plain_error('Groq returned HTTP 429. {"error":{"message":"Limit 10"}}')
+    assert plain_error('Groq returned HTTP 400. {"error":{}}') == "Groq returned HTTP 400."
+    assert plain_error("microphone unavailable") == "microphone unavailable"
+
+
+def test_an_error_in_a_callback_does_not_end_scout(qt_app, monkeypatch, caplog) -> None:
+    from PyQt6.QtCore import QTimer
+
+    from scout.desktop import overlay
+
+    monkeypatch.setattr(sys, "excepthook", overlay._log_callback_error)
+    monkeypatch.setattr(overlay.logger, "propagate", True)
+    monkeypatch.setattr(overlay.logger, "handlers", [caplog.handler])
+    QTimer.singleShot(0, lambda: 1 / 0)
+    qt_app.processEvents()  # aborts the whole test run if the hook does not hold
+    assert "error in a UI callback" in caplog.text
+
+
+def test_hiding_scout_keeps_the_wake_word_listening(qt_app, settings) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    calls: list[str] = []
+    window.wake_listener = SimpleNamespace(
+        end_conversation=lambda: calls.append("end"), stop=lambda: calls.append("stop")
+    )
+    window.panel.hide_clicked.emit()
+    assert window.isHidden() and "stop" not in calls
+    window.close()
+    assert "stop" in calls
 
 
 def test_ui_state_signal_updates_the_interface(qt_app, settings) -> None:
@@ -243,9 +292,10 @@ def test_completion_handler_records_a_real_assistant_turn(qt_app) -> None:
         _set_state=lambda *_args: None,
         _settle_timer=SimpleNamespace(start=lambda *_args: None, stop=lambda: None),
         geometry=lambda: None,
-        summary_win=SimpleNamespace(
-            show_summary=lambda *args, **kwargs: summary_calls.append((args, kwargs))
-        ),
+        _start_next_queued=lambda: None,
+        panel=SimpleNamespace(set_answer=lambda *args: summary_calls.append(args)),
+        _conversation=True,
+        _conv_timer=SimpleNamespace(start=lambda *_a: None),
     )
 
     ScoutOverlayWindow._on_worker_finished(stub, "title", "answer", 0.2, [])
@@ -255,3 +305,92 @@ def test_completion_handler_records_a_real_assistant_turn(qt_app) -> None:
     assert isinstance(stub.history[1], AssistantTurn)
     assert stub.history[1].text == "answer"
     assert summary_calls
+
+
+def test_overlay_restores_saved_position(qt_app, settings) -> None:
+    pos_file = settings.data_dir / "overlay_position_qt.json"
+    pos_file.write_text('{"x": 40, "y": 50}', encoding="utf-8")
+
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    assert (window.x(), window.y()) == (40, 50)
+    window.close()
+
+
+def test_overlay_voiceover_toggle_and_barge_in(qt_app, settings, monkeypatch) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    assert window.settings.speak_replies is False
+
+    window.toggle_speak_replies()
+    assert window.settings.speak_replies is True
+    assert "on" in window.panel.voice_btn.toolTip()
+
+    stopped: list[bool] = []
+    monkeypatch.setattr("scout.desktop.overlay.stop_speaking", lambda: stopped.append(True))
+    monkeypatch.setattr(
+        "scout.desktop.overlay.record_wav",
+        lambda **_kwargs: None,
+    )
+    window._set_state("speaking", "")
+    window.start_voice()
+
+    assert stopped == [True]
+    assert window.state == "listening"
+    window.close()
+
+
+def test_wake_from_a_plain_thread_reaches_the_gui_thread() -> None:
+    """QTimer.singleShot silently drops calls made off the GUI thread; signals do not."""
+    import threading
+
+    from PyQt6.QtCore import QCoreApplication, QObject, Qt, QTimer, pyqtSignal
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+
+    class Box(QObject):
+        sig = pyqtSignal()
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.hits = 0
+            self.sig.connect(self._hit, Qt.ConnectionType.QueuedConnection)
+
+        def _hit(self) -> None:
+            self.hits += 1
+
+    box = Box()
+    threading.Thread(target=box.sig.emit).start()
+    QTimer.singleShot(300, app.quit)
+    app.exec()
+    assert box.hits == 1
+
+
+def test_conversation_queues_tasks_said_while_busy_and_runs_them_next(qt_app) -> None:
+    started: list[str] = []
+    running = [True]
+    stub = SimpleNamespace(
+        _conversation=True,
+        _task_queue=[],
+        _approval_open=False,
+        _conv_timer=SimpleNamespace(start=lambda *_a: None),
+        worker=SimpleNamespace(isRunning=lambda: running[0]),
+        _start_agent_request=started.append,
+        _show_queue=lambda: None,
+        emergency_stop=lambda: started.append("STOPPED"),
+    )
+    stub._start_next_queued = lambda: ScoutOverlayWindow._start_next_queued(stub)
+
+    ScoutOverlayWindow._on_utterance_text(stub, "open notepad")
+    ScoutOverlayWindow._on_utterance_text(stub, "open calculator")
+    assert stub._task_queue == ["open notepad", "open calculator"] and not started
+
+    running[0] = False
+    stub._start_next_queued()
+    assert started == ["open notepad"] and stub._task_queue == ["open calculator"]
+
+    running[0] = True
+    ScoutOverlayWindow._on_utterance_text(stub, "stop")  # clears the queue, stops the task
+    assert stub._task_queue == [] and started[-1] == "STOPPED"

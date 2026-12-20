@@ -15,6 +15,11 @@ from platformdirs import user_config_path, user_data_path, user_log_path
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+DEFAULT_WAKE_WORDS = (
+    "hey scout", "scout", "hey scott", "hey claude",
+    "hey malvi", "malvi", "mulvey", "hey mulvey",
+)  # fmt: skip
+
 APP_NAME = "scout"
 
 DEFAULT_ALLOWED_APPS: tuple[str, ...] = (
@@ -73,9 +78,12 @@ class Settings(BaseSettings):
     # otherwise the primary provider. "groq" forces it; "gemini" disables it.
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
-    groq_stt_model: str = "whisper-large-v3-turbo"
+    groq_stt_model: str = "whisper-large-v3"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     stt_provider: str = "auto"
+    # Language you speak to Scout (ISO code). Naming it stops Whisper from guessing
+    # another language on short commands; empty detects it every time.
+    stt_language: str = "en"
     # Flash-lite answers tool-call turns in ~1s; larger Flash models take 9-70s.
     model: str = "gemini-3.5-flash-lite"
     # -1 leaves the provider default. 0 disables thinking on models that allow it
@@ -85,7 +93,11 @@ class Settings(BaseSettings):
     # Set minimal/low/medium/high to request explicit thinking.
     thinking_level: str = ""
 
-    max_tool_steps: int = Field(default=8, ge=1, le=40)
+    max_tool_steps: int = Field(default=24, ge=1, le=60)
+    # Scout's own browser window; False lets you watch it work.
+    browser_headless: bool = False
+    # Plain "open X" commands skip the model and launch directly.
+    fast_path: bool = True
     tool_timeout: float = Field(default=60.0, gt=0, le=600)
     request_timeout: float = Field(default=120.0, gt=0, le=600)
     max_retries: int = Field(default=2, ge=0, le=5)
@@ -97,7 +109,8 @@ class Settings(BaseSettings):
 
     voice_model: str = ""  # empty = use `model`
     voice_max_seconds: float = Field(default=15.0, gt=1.0, le=60.0)
-    voice_silence_seconds: float = Field(default=1.2, gt=0.3, le=5.0)
+    # The pause that ends a spoken request. Raise it if Scout cuts you off.
+    voice_silence_seconds: float = Field(default=0.9, gt=0.3, le=5.0)
     overlay_opacity: float = Field(default=0.65, ge=0.3, le=1.0)
     overlay_label: str = Field(default="scout", max_length=60)
     full_access: bool = Field(
@@ -123,6 +136,15 @@ class Settings(BaseSettings):
 
     # Cloud wake-word audio is opt-in; hotkey/custom local detectors still work.
     wake_cloud_fallback: bool = False
+    # Offline wake phrases (SCOUT_WAKE_WORDS, comma separated). The one list both
+    # wake engines use; "scott" covers how the model often hears "Scout".
+    wake_words: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(DEFAULT_WAKE_WORDS)
+    )
+    # Microphone for wake word and voice input: an index or part of its name
+    # (see `scout wake-test --list`). Empty uses the Windows default input.
+    mic_device: str = ""
+    wake_min_confidence: float = Field(default=0.75, ge=0.3, le=0.99)
 
     # Hybrid brain: keep working when the cloud is unreachable.
     fallback_provider: str = ""  # "ollama" enables the local fallback
@@ -162,6 +184,7 @@ class Settings(BaseSettings):
     # Spoken replies use the OS speech engine; off by default.
     speak_replies: bool = False
     speech_rate: int = Field(default=0, ge=-10, le=10)
+    speech_voice: str = ""
 
     # Optional cloud voice API for both transcription and speech. Empty URL
     # keeps the local path (Gemini audio input + OS speech engine). The default
@@ -194,6 +217,7 @@ class Settings(BaseSettings):
         "egress_allowlist",
         "screenshot_blocked_titles",
         "monitor_keywords",
+        "wake_words",
         "shell_allowed_commands",
         mode="before",
     )
@@ -214,7 +238,7 @@ class Settings(BaseSettings):
     @classmethod
     def _check_fallback(cls, value: str) -> str:
         provider = value.strip().lower()
-        allowed = {"", "ollama"}
+        allowed = {"", "ollama", "gemini", "groq"}
         if provider not in allowed:
             raise ValueError(f"fallback_provider must be one of {sorted(allowed)}")
         return provider

@@ -13,12 +13,14 @@ Use it only when that is acceptable, and keep audio local otherwise.
 from __future__ import annotations
 
 import json
+import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from scout.logging import get_logger
 from scout.multipart import multipart_body
 from scout.providers.base import (
     AssistantTurn,
@@ -32,6 +34,8 @@ from scout.providers.base import (
     UserTurn,
 )
 from scout.security import redact_secrets
+
+logger = get_logger("providers.groq")
 
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 MAX_ERROR_BODY = 500
@@ -56,11 +60,16 @@ def _friendly_error(exc: Exception, api_key: str) -> str:
     return f"Groq request failed: {message}"
 
 
+OLD_RESULT_CHARS = 600
+
+
 def _to_messages(system: str, turns: Sequence[Turn]) -> list[dict[str, Any]]:
     """Translate Scout turns into OpenAI-compatible chat messages."""
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
     pending_ids: list[str] = []
     generated = 0
+    # Results from earlier steps were already acted on; only recent ones go in full.
+    recent = {id(t) for t in [t for t in turns if isinstance(t, ToolTurn)][-2:]}
 
     for turn in turns:
         if isinstance(turn, UserTurn):
@@ -94,14 +103,32 @@ def _to_messages(system: str, turns: Sequence[Turn]) -> list[dict[str, Any]]:
             messages.append(message)
         elif isinstance(turn, ToolTurn):
             call_id = turn.call_id or (pending_ids.pop(0) if pending_ids else "")
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": json.dumps(turn.payload, ensure_ascii=False, default=str),
-                }
-            )
+            content = json.dumps(turn.payload, ensure_ascii=False, default=str)
+            if id(turn) not in recent and len(content) > OLD_RESULT_CHARS:
+                content = content[:OLD_RESULT_CHARS] + "… (shortened)"
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
     return messages
+
+
+# The registry validates these limits on every call, so the model need not read them:
+# the free tier allows 8,000 tokens a minute and every step resends the schemas.
+_LOCAL_ONLY_KEYS = frozenset(
+    {"minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "additionalProperties"}
+)
+
+
+def _slim(schema: Any) -> Any:
+    if isinstance(schema, dict):
+        return {
+            key: (
+                {name: _slim(spec) for name, spec in value.items()}  # argument names, not keywords
+                if key == "properties"
+                else _slim(value)
+            )
+            for key, value in schema.items()
+            if key not in _LOCAL_ONLY_KEYS and not (key == "required" and not value)
+        }
+    return schema
 
 
 def _tool_specs(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -111,9 +138,7 @@ def _tool_specs(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             "function": {
                 "name": spec["name"],
                 "description": spec.get("description", ""),
-                "parameters": spec.get(
-                    "parameters", {"type": "object", "properties": {}}
-                ),
+                "parameters": _slim(spec.get("parameters", {"type": "object", "properties": {}})),
             },
         }
         for spec in tools
@@ -132,6 +157,70 @@ def _parse_arguments(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _retry_delay(code: int, detail: str, attempt: int) -> float:
+    """Back-off seconds. A 429 names its own reset ("try again in 6.9s"); honour it."""
+    if code == 429:
+        found = re.search(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)", detail)
+        if found:
+            seconds = float(found.group(2)) / (1000 if found.group(3) == "ms" else 1)
+            return min(seconds + int(found.group(1) or 0) * 60 + 0.3, 25.0)
+    return min(2 ** (attempt - 1), 4)
+
+
+def _recover_failed_tool_call(exc: ProviderError) -> ProviderReply | None:
+    """Groq rejects a call to a tool outside this request's tool list (HTTP 400)
+    but returns what the model wanted. Use it, so a not-yet-loaded category does
+    not abort the run; the registry still validates and authorizes the call."""
+    try:
+        error = json.loads(getattr(exc, "detail", ""))["error"]
+        if error.get("code") != "tool_use_failed":
+            return None
+        call = json.loads(error["failed_generation"])
+        name, arguments = str(call["name"]), call.get("arguments") or {}
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(arguments, dict) or not name:
+        return None
+    return ProviderReply(
+        text=None,
+        tool_calls=[ToolCall(name=name, arguments=arguments, call_id="recovered")],
+        raw=None,
+        finish_reason="tool_calls",
+    )
+
+
+class NoSpeechError(ProviderError):
+    """The clip held no usable speech. Not an outage: do not try another engine."""
+
+
+# Free-tier limits count per model, so a busy model has a ready stand-in.
+CHAT_STAND_INS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+SEARCH_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+STT_STAND_INS = ("whisper-large-v3", "whisper-large-v3-turbo")
+# Whisper follows the vocabulary and style of this text (224 tokens at most).
+STT_PROMPT = (
+    "Hey Scout, open YouTube and play a song. Open Chrome, Notepad, WhatsApp, Spotify, "
+    "VS Code, Gmail, File Explorer or the Claude desktop app. Play the first video. "
+    "Search Google. Close the tab. Turn the volume up. Take a screenshot."
+)
+
+
+def _confident_text(payload: dict[str, Any]) -> str:
+    """Join the segments Whisper was sure about; noise comes back as invented words."""
+    segments = payload.get("segments")
+    if not isinstance(segments, list):
+        return str(payload.get("text") or "")
+    kept = []
+    for part in segments:
+        logprob = float(part.get("avg_logprob") or 0.0)
+        silence = float(part.get("no_speech_prob") or 0.0)
+        if logprob < -1.0 or (silence > 0.5 and logprob < -0.5):
+            logger.info("ignored unclear speech (confidence %.2f, silence %.2f)", logprob, silence)
+            continue
+        kept.append(str(part.get("text") or ""))
+    return "".join(kept)
+
+
 class GroqProvider(ModelProvider):
     """Groq chat completions plus hosted Whisper transcription."""
 
@@ -142,13 +231,15 @@ class GroqProvider(ModelProvider):
         *,
         model: str,
         api_key: str,
-        stt_model: str = "whisper-large-v3-turbo",
+        stt_model: str = "whisper-large-v3",
+        stt_language: str = "en",
         base_url: str = DEFAULT_BASE_URL,
         request_timeout: float = 120.0,
         max_retries: int = 2,
     ) -> None:
         super().__init__(model=model, api_key=api_key, request_timeout=request_timeout)
         self.stt_model = stt_model
+        self.stt_language = stt_language
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
 
@@ -163,7 +254,27 @@ class GroqProvider(ModelProvider):
     def _endpoint(self, path: str) -> str:
         return f"{self.base_url}/{path.lstrip('/')}"
 
-    def _request(self, request: Request) -> dict[str, Any]:
+    def _with_stand_ins(
+        self, model: str, stand_ins: tuple[str, ...], call: Callable[[str, bool], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Run call(model, last_choice); a rate-limited or confused model hands over."""
+        models = [model, *(m for m in stand_ins if m != model)] if model in stand_ins else [model]
+        for candidate in models[:-1]:
+            try:
+                return call(candidate, False)
+            except ProviderError as exc:
+                # A garbled tool call is the model's slip: another one usually gets it right.
+                garbled = "parse tool call arguments" in getattr(exc, "detail", "")
+                if getattr(exc, "status", 0) != 429 and not garbled:
+                    raise
+                logger.info(
+                    "%s %s; using the next Groq model",
+                    candidate,
+                    "wrote a broken tool call" if garbled else "is rate limited",
+                )
+        return call(models[-1], True)
+
+    def _request(self, request: Request, *, wait_on_limit: bool = True) -> dict[str, Any]:
         attempts = self.max_retries + 1
         for attempt in range(1, attempts + 1):
             try:
@@ -185,10 +296,16 @@ class GroqProvider(ModelProvider):
                 message = f"Groq returned HTTP {exc.code}."
                 if detail:
                     message += f" {detail[:MAX_ERROR_BODY]}"
-                if exc.code in {429, 500, 502, 503, 504} and attempt < attempts:
-                    time.sleep(min(2 ** (attempt - 1), 4))
+                delay = _retry_delay(exc.code, detail, attempt)
+                # A long rate-limit wait is worse than failing over to the fallback model.
+                retryable = exc.code in {500, 502, 503, 504} or (exc.code == 429 and wait_on_limit)
+                if retryable and attempt < attempts and delay <= 8:
+                    time.sleep(delay)
                     continue
-                raise ProviderError(message) from exc
+                error = ProviderError(message)
+                error.detail = detail  # type: ignore[attr-defined]
+                error.status = exc.code  # type: ignore[attr-defined]
+                raise error from exc
             except URLError as exc:
                 if attempt < attempts:
                     time.sleep(min(2 ** (attempt - 1), 4))
@@ -214,20 +331,42 @@ class GroqProvider(ModelProvider):
         tools: Sequence[dict[str, Any]],
     ) -> ProviderReply:
         payload: dict[str, Any] = {
-            "model": self.model,
             "messages": _to_messages(system, turns),
             "temperature": 0.2,
         }
+        if self.model in CHAT_STAND_INS:
+            # Reasoning tokens count against the reply budget and the 8k TPM limit.
+            payload["reasoning_effort"] = "low"
+            payload["max_completion_tokens"] = 4096
         if tools:
             payload["tools"] = _tool_specs(tools)
             payload["tool_choice"] = "auto"
-        request = Request(
-            self._endpoint("/chat/completions"),
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers("application/json"),
-            method="POST",
+
+        def send(model: str, last: bool) -> dict[str, Any]:
+            request = Request(
+                self._endpoint("/chat/completions"),
+                data=json.dumps({"model": model, **payload}, ensure_ascii=False).encode("utf-8"),
+                headers=self._headers("application/json"),
+                method="POST",
+            )
+            return self._request(request, wait_on_limit=last)
+
+        try:
+            data = self._with_stand_ins(self.model, CHAT_STAND_INS, send)
+        except ProviderError as exc:
+            recovered = _recover_failed_tool_call(exc)
+            if recovered is None:
+                raise
+            return recovered
+        usage = data.get("usage") or {}
+        logger.info(
+            "groq %s: %s prompt tokens (%s cached), %s reply tokens, %.2fs",
+            data.get("model", self.model),
+            usage.get("prompt_tokens"),
+            (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+            usage.get("completion_tokens"),
+            float(usage.get("total_time") or 0.0),
         )
-        data = self._request(request)
         choices = data.get("choices") or []
         if not choices:
             raise ProviderError("Groq returned no choices for the request.")
@@ -258,25 +397,70 @@ class GroqProvider(ModelProvider):
             finish_reason=finish,
         )
 
+    def search_web(self, query: str) -> tuple[str, list[str]]:
+        """Answer from a live web search run by Groq; returns (answer, source URLs)."""
+
+        def send(model: str, last: bool) -> dict[str, Any]:
+            body = {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Search the web and report the facts that answer this, with "
+                        f"numbers, dates and site names, in at most 120 words: {query}",
+                    }
+                ],
+                "tools": [{"type": "browser_search"}],
+                "tool_choice": "required",
+                "reasoning_effort": "low",
+                "max_completion_tokens": 2048,
+            }
+            request = Request(
+                self._endpoint("/chat/completions"),
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers=self._headers("application/json"),
+                method="POST",
+            )
+            return self._request(request, wait_on_limit=last)
+
+        # Only the gpt-oss models have the built-in search tool.
+        data = self._with_stand_ins(SEARCH_MODELS[0], SEARCH_MODELS, send)
+        message = ((data.get("choices") or [{}])[0]).get("message") or {}
+        answer = re.sub(r"【[^】]*】", "", str(message.get("content") or "")).strip()
+        if not answer:
+            raise ProviderError("Groq's web search returned no answer.")
+        urls = re.findall(
+            r"https?://[^\s\"'<>)\]]+", json.dumps(message.get("executed_tools") or [])
+        )
+        return answer, list(dict.fromkeys(u.rstrip("\\.,") for u in urls))[:5]
+
     def transcribe_audio(self, data: bytes, *, mime_type: str = "audio/wav") -> str:
         """Transcribe a WAV clip with Groq's hosted Whisper model."""
         if not data:
             raise ProviderError("There is no audio to transcribe.")
-        body, content_type = multipart_body(
-            {"model": self.stt_model, "response_format": "json"},
-            filename="audio.wav",
-            file_bytes=data,
-            file_type=mime_type,
-        )
-        request = Request(
-            self._endpoint("/audio/transcriptions"),
-            data=body,
-            headers=self._headers(content_type),
-            method="POST",
-        )
-        payload = self._request(request)
-        text = payload.get("text") if isinstance(payload, dict) else None
-        cleaned = " ".join(str(text or "").split())
+        fields = {"response_format": "verbose_json", "temperature": "0"}
+        if self.stt_language:
+            fields["language"] = self.stt_language
+        if self.stt_language in ("", "en"):
+            fields["prompt"] = STT_PROMPT
+
+        def send(model: str, last: bool) -> dict[str, Any]:
+            body, content_type = multipart_body(
+                {"model": model, **fields},
+                filename="audio.wav",
+                file_bytes=data,
+                file_type=mime_type,
+            )
+            request = Request(
+                self._endpoint("/audio/transcriptions"),
+                data=body,
+                headers=self._headers(content_type),
+                method="POST",
+            )
+            return self._request(request, wait_on_limit=last)
+
+        payload = self._with_stand_ins(self.stt_model, STT_STAND_INS, send)
+        cleaned = " ".join(_confident_text(payload).split())
         if not cleaned:
-            raise ProviderError("No speech was detected in the recording.")
+            raise NoSpeechError("No speech was detected in the recording.")
         return cleaned

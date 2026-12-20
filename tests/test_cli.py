@@ -209,3 +209,19 @@ def test_interactive_enable_command(patched, monkeypatch) -> None:
     assert result.exit_code == 0
     assert "Scout Assistant Mode enabled!" in result.output
     assert any("enable" in str(cmd) for cmd in spawned)
+
+
+def test_interactive_speak_and_stop_commands(patched, monkeypatch) -> None:
+    spoken: list[str] = []
+    stopped: list[bool] = []
+    monkeypatch.setattr(
+        cli, "create_provider", lambda _s: FakeProvider([ProviderReply(text="Done!")])
+    )
+    monkeypatch.setattr(cli, "speak_reply", lambda _s, text: spoken.append(text) or True)
+    monkeypatch.setattr(cli, "stop_speaking", lambda: stopped.append(True))
+
+    result = runner.invoke(cli.app, [], input="/speak\nhello\n/stop\n/exit\n")
+    assert result.exit_code == 0
+    assert "voiceover: on" in result.output
+    assert spoken == ["Done!"]
+    assert len(stopped) >= 2

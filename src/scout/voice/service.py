@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 
 from scout.logging import get_logger
 from scout.providers import ProviderError
-from scout.voice.playback import play_audio
+from scout.providers.groq import NoSpeechError
+from scout.voice.playback import play_audio, stop_playback
 from scout.voice.provider import VoiceError, voice_provider_from_settings
 
 if TYPE_CHECKING:
@@ -32,7 +33,8 @@ def transcription_provider(settings: Settings, primary: ModelProvider) -> ModelP
     listening: the primary provider is used. When the primary already is Groq,
     it is returned unchanged.
     """
-    if getattr(primary, "name", "") == "groq":
+    # A hybrid brain led by Groq transcribes with Groq, then with its fallback.
+    if getattr(getattr(primary, "primary", primary), "name", "") == "groq":
         return primary
     if settings.stt_provider == "gemini":
         return primary
@@ -51,6 +53,7 @@ def transcription_provider(settings: Settings, primary: ModelProvider) -> ModelP
         model=settings.groq_model,
         api_key=key,
         stt_model=settings.groq_stt_model,
+        stt_language=settings.stt_language,
         base_url=settings.groq_base_url,
         request_timeout=settings.request_timeout,
         max_retries=settings.max_retries,
@@ -84,6 +87,8 @@ def transcribe_recording(
     if stt is not provider:
         try:
             return stt.transcribe_audio(recording.wav, mime_type="audio/wav")
+        except NoSpeechError:
+            raise
         except ProviderError as exc:
             logger.warning(
                 "Groq transcription failed, using %s: %s",
@@ -96,9 +101,19 @@ def transcribe_recording(
     return transcribe_wav(provider, recording)
 
 
+def stop_speaking() -> None:
+    """Interrupt any active cloud or local spoken reply."""
+    from scout.voice.tts import stop_speaking as stop_tts
+
+    stop_playback()
+    stop_tts()
+
+
 def speak_reply(settings: Settings, text: str) -> bool:
     """Speak with the voice API when configured, else with the OS engine."""
-    cleaned = " ".join(str(text).split()).strip()
+    from scout.voice import tts
+
+    cleaned = tts.prepare_speech_text(text)
     if not cleaned:
         return False
 
@@ -118,6 +133,7 @@ def speak_reply(settings: Settings, text: str) -> bool:
                 return True
             logger.warning("voice API audio could not be played, using the OS voice")
 
-    from scout.voice.tts import speak
-
-    return speak(cleaned, rate=settings.speech_rate)
+    voice = getattr(settings, "speech_voice", "").strip()
+    if voice:
+        return tts.speak(cleaned, rate=settings.speech_rate, voice=voice)
+    return tts.speak(cleaned, rate=settings.speech_rate)

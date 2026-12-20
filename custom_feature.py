@@ -30,20 +30,13 @@ def on_enable() -> None:
     # Example: You can write any custom code here
 
 
-def custom_wake_detector(pcm: bytes) -> bool:
-    """Custom wake/activation detector hook.
-
-    Args:
-        pcm: Raw 16kHz, 16-bit mono PCM bytes captured from the microphone.
-
-    Returns:
-        bool: True if Scout should wake up and start voice interaction immediately.
-    """
-    # Example:
-    # 1. You can pass `pcm` to your own ML model (e.g., openWakeWord, Porcupine, whisper, etc.)
-    # 2. Or check specific acoustic frequency / energy triggers
-    # 3. Return True when you want Scout to immediately pop up and listen
-    return False
+# Uncomment to add your own detector. Scout's built-in offline wake phrases keep
+# working next to it; leaving a stub that always returns False only wastes a
+# second microphone stream.
+#
+# def custom_wake_detector(pcm: bytes) -> bool:
+#     """pcm: 16 kHz, 16-bit mono audio of one speech burst. Return True to wake Scout."""
+#     return False
 
 
 def register() -> None:

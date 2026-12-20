@@ -19,57 +19,59 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import getpass
 import json
 import logging
-import math
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import (
+    QEvent,
+    QLockFile,
     QObject,
     QPoint,
-    QRect,
-    QRectF,
-    QSize,
     Qt,
     QThread,
     QTimer,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
-    QBrush,
     QColor,
-    QFont,
     QIcon,
-    QLinearGradient,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPixmap,
 )
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
-    QHBoxLayout,
     QInputDialog,
-    QLabel,
-    QLineEdit,
     QMenu,
     QMessageBox,
-    QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 from scout.agent import Agent, AgentCancelled, AgentHooks
+from scout.agent.prompt import IGNORED, VOICE_NOTE, is_ignored
 from scout.config import Settings
 from scout.control import EMERGENCY_STOP
 from scout.desktop.character import ScoutCompanionWindow
+from scout.desktop.panel import (
+    FONT,
+    HIDDEN_TOOLS,
+    INK,
+    LINE,
+    RAISED,
+    TEXT,
+    ScoutPanel,
+    ScoutPill,
+    describe_step,
+)
 from scout.providers import (
     AssistantTurn,
     ProviderError,
@@ -77,33 +79,57 @@ from scout.providers import (
     UserTurn,
     create_provider,
 )
+from scout.providers.groq import NoSpeechError
 from scout.security.policy import ApprovalDecision, ApprovalRequest
 from scout.tools import build_registry
 from scout.voice import (
+    SAMPLERATE,
     GlobalHotkeyListener,
+    Recording,
     VoiceError,
     WakeWordListener,
+    clean_transcript,
+    encode_wav,
+    is_goodbye,
+    is_hallucination,
+    is_stop,
+    mic_device,
     record_wav,
+    strip_wake,
 )
-from scout.voice.service import speak_reply, transcribe_recording, transcription_provider
+from scout.voice.service import (
+    speak_reply,
+    stop_speaking,
+    transcribe_recording,
+    transcription_provider,
+)
 
-# Visual Constants
-CARD_BG = "#ffffff"
-CARD_BORDER = "#e2e8f0"
-CARD_BORDER_ACTIVE = "#c4b5fd"
-TEXT_DARK = "#0f172a"
-TEXT_MUTED = "#64748b"
-WAVE_PURPLE = "#8b5cf6"
-ACCENT_BLUE = "#3b82f6"
-RETICLE_COLOR = "#a5b4fc"
-ORBIT_RING_COLOR = "#e0e7ff"
+# Conversation mode: back to wake-word only after this long with nothing to do.
+CONVERSATION_IDLE_MS = 60_000
+# Ignore speech this soon after Scout stops talking: it is its own echo.
+ECHO_GUARD_SECONDS = 1.5
+# Tasks said while Scout is busy wait in order, up to this many.
+MAX_QUEUED_TASKS = 5
+SHADOW = 18  # transparent margin around the card for its drop shadow
 
 logger = logging.getLogger("scout.overlay")
 
 ASSETS_DIR = Path(__file__).resolve().parent
 ICON_PNG_PATH = ASSETS_DIR / "scout_icon.png"
 ICO_PATH = ASSETS_DIR / "scout_icon.ico"
-ORB_PNG_PATH = ASSETS_DIR / "scout_orb.png"
+
+
+def raise_window(win_id: int) -> None:
+    """Show a window above everything without taking the keyboard focus.
+
+    Scout types into whatever the user had focused, so it must not steal focus
+    when it merely appears.
+    """
+    if os.name != "nt":
+        return
+    with contextlib.suppress(Exception):
+        # HWND_TOPMOST; NOSIZE | NOMOVE | NOACTIVATE | SHOWWINDOW
+        ctypes.windll.user32.SetWindowPos(win_id, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40)
 
 
 def force_foreground_window(win_id: int) -> None:
@@ -118,438 +144,6 @@ def force_foreground_window(win_id: int) -> None:
         )  # HWND_TOPMOST | SWP_SHOWWINDOW
         user32.BringWindowToTop(win_id)
         user32.SetForegroundWindow(win_id)
-
-
-# ----------------------------------------------------------------------
-# 1. Custom High-Clarity Paint Widgets
-# ----------------------------------------------------------------------
-
-
-class WaveformWidget(QWidget):
-    """Smooth, anti-aliased vertical audio waveform bars matching Reference Image 2."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedSize(65, 30)
-        self.state = "idle"  # idle, listening, thinking, acting
-        self.phase = 0.0
-
-    def set_state(self, state: str) -> None:
-        self.state = state
-        self.update()
-
-    def advance(self, step: float = 0.22) -> None:
-        self.phase += step
-        self.update()
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        envelope = [0.25, 0.45, 0.75, 1.0, 1.25, 1.4, 1.25, 1.0, 0.75, 0.45, 0.25]
-        h = self.height()
-        cy = h / 2.0
-        start_x = 6.0
-        spacing = 5.0
-
-        pen = QPen(QColor(WAVE_PURPLE))
-        pen.setWidthF(2.6)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-
-        now = self.phase
-        for i, env in enumerate(envelope):
-            if self.state == "listening":
-                wave = 0.5 + 0.5 * math.sin(now * 3.5 + i * 0.7)
-                flutter = 0.2 * math.cos(now * 5.0 + i * 1.3)
-                bh = max(4.0, min(24.0, 22.0 * env * (wave + flutter)))
-            elif self.state == "thinking":
-                wave = 0.5 + 0.5 * math.sin(now * 2.2 + i * 0.5)
-                bh = max(4.0, min(18.0, 16.0 * wave * env))
-            elif self.state == "acting":
-                wave = 0.5 + 0.5 * math.sin(now * 2.8 - i * 0.6)
-                bh = max(4.0, min(20.0, 18.0 * wave))
-            elif self.state == "speaking":
-                wave = 0.5 + 0.5 * math.sin(now * 4.2 + i * 0.9)
-                flutter = 0.15 * math.cos(now * 6.5 + i * 1.4)
-                bh = max(4.0, min(22.0, 20.0 * wave * env + flutter * 6.0))
-            else:
-                wave = 0.5 + 0.5 * math.sin(now * 1.0 + i * 0.4)
-                bh = max(3.0, min(10.0, 7.0 * env * (0.8 + 0.2 * wave)))
-
-            bx = start_x + i * spacing
-            painter.drawLine(
-                QPoint(int(bx), int(cy - bh / 2.0)), QPoint(int(bx), int(cy + bh / 2.0))
-            )
-
-
-class OrbWidget(QWidget):
-    """Holographic 3D glowing sphere with animated sine wave matching Reference Image 3."""
-
-    def __init__(self, orb_pixmap: QPixmap | None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedSize(100, 100)
-        self.orb_pixmap = orb_pixmap
-        self.phase = 0.0
-
-    def advance(self, step: float = 0.18) -> None:
-        self.phase += step
-        self.update()
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-
-        # Draw 3D Orb Pixmap
-        if self.orb_pixmap and not self.orb_pixmap.isNull():
-            target_rect = QRect(int(cx - 45), int(cy - 45), 90, 90)
-            painter.drawPixmap(target_rect, self.orb_pixmap)
-        else:
-            # Fallback procedural gradient
-            grad = QLinearGradient(cx - 45, cy - 45, cx + 45, cy + 45)
-            grad.setColorAt(0.0, QColor("#06b6d4"))
-            grad.setColorAt(0.5, QColor("#3b82f6"))
-            grad.setColorAt(1.0, QColor("#8b5cf6"))
-            painter.setBrush(QBrush(grad))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPoint(int(cx), int(cy)), 44, 44)
-
-        # Draw glowing white sine wave across orb equator
-        path = QPainterPath()
-        first = True
-        for dx in range(-40, 41, 2):
-            px = cx + dx
-            # Gaussian bell curve envelope keeps wave gracefully bounded
-            amp = 13.0 * math.exp(-((dx / 26.0) ** 2))
-            py = cy + amp * math.sin(dx * 0.12 - self.phase)
-            if first:
-                path.moveTo(px, py)
-                first = False
-            else:
-                path.lineTo(px, py)
-
-        pen = QPen(QColor(255, 255, 255, 235))
-        pen.setWidthF(2.6)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.drawPath(path)
-
-
-class OrbitWidget(QWidget):
-    """Reference Image 1: Concentric orbital rings with 5 capability nodes."""
-
-    node_selected = pyqtSignal(str, str)
-
-    def __init__(self, logo_pixmap: QPixmap | None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedSize(308, 220)
-        self.logo_pixmap = logo_pixmap
-        self.selected_node = ""
-
-        # 5 capability groups that actually exist in the tool registry.
-        self.nodes = [
-            ("Files", -math.pi / 2, "📁", "Search, list & read workspace files"),
-            ("Desktop", -math.pi / 2 + 2 * math.pi / 5, "🖥", "Windows, OCR, screenshots & input"),
-            ("Web", -math.pi / 2 + 4 * math.pi / 5, "🌐", "Open websites & run web searches"),
-            ("Apps", -math.pi / 2 + 6 * math.pi / 5, "⊞", "Launch allowlisted applications"),
-            ("System", -math.pi / 2 + 8 * math.pi / 5, "📊", "CPU, memory, disk & processes"),
-        ]
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        pos = event.position()
-        cx, cy = self.width() / 2.0, self.height() / 2.0 - 10
-        orbit_r = 75.0
-
-        for label, angle, _icon, desc in self.nodes:
-            nx = cx + orbit_r * math.cos(angle)
-            ny = cy + orbit_r * math.sin(angle)
-            if math.hypot(pos.x() - nx, pos.y() - ny) <= 20:
-                self.selected_node = label
-                self.node_selected.emit(label, desc)
-                self.update()
-                return
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        cx, cy = self.width() / 2.0, self.height() / 2.0 - 10
-
-        # Concentric orbital rings
-        for r, color, w in [
-            (40, "#f1f5f9", 1.0),
-            (75, ORBIT_RING_COLOR, 1.4),
-            (110, "#f8fafc", 1.0),
-        ]:
-            pen = QPen(QColor(color))
-            pen.setWidthF(w)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QPoint(int(cx), int(cy)), r, r)
-
-        # Center compass badge
-        if self.logo_pixmap and not self.logo_pixmap.isNull():
-            target_rect = QRect(int(cx - 24), int(cy - 24), 48, 48)
-            painter.drawPixmap(target_rect, self.logo_pixmap)
-        else:
-            painter.setBrush(QBrush(QColor("#ffffff")))
-            painter.setPen(QPen(QColor("#c7d2fe"), 2))
-            painter.drawEllipse(QPoint(int(cx), int(cy)), 22, 22)
-
-        # 5 Capability Nodes
-        orbit_r = 75.0
-        for label, angle, icon, _desc in self.nodes:
-            nx = cx + orbit_r * math.cos(angle)
-            ny = cy + orbit_r * math.sin(angle)
-            is_sel = self.selected_node == label
-
-            # Squircle badge
-            badge_rect = QRectF(nx - 18, ny - 18, 36, 36)
-            path = QPainterPath()
-            path.addRoundedRect(badge_rect, 10, 10)
-
-            painter.setBrush(QBrush(QColor("#ffffff")))
-            pen_color = "#8b5cf6" if is_sel else "#e2e8f0"
-            painter.setPen(QPen(QColor(pen_color), 2.0 if is_sel else 1.0))
-            painter.drawPath(path)
-
-            # Icon text
-            painter.setPen(QColor("#3b82f6" if label in ("Files", "Apps", "Web") else "#8b5cf6"))
-            painter.setFont(QFont("Segoe UI Emoji", 10, QFont.Weight.Bold))
-            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, icon)
-
-            # Tiny label below squircle
-            painter.setPen(QColor(TEXT_MUTED))
-            painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
-            lbl_rect = QRectF(nx - 30, ny + 20, 60, 14)
-            painter.drawText(lbl_rect, Qt.AlignmentFlag.AlignCenter, label)
-
-
-# ----------------------------------------------------------------------
-# 2. Executive Floating Summary Card Window
-# ----------------------------------------------------------------------
-
-
-class SummaryCard(QWidget):
-    """Floating executive summary card matching modern mobile/desktop HUDs."""
-
-    talk_again_requested = pyqtSignal()
-    reply_requested = pyqtSignal()
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(None)  # Top-level window
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedWidth(380)
-
-        # Outer layout for drop shadow padding
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 14, 14, 14)
-
-        # Card container
-        self.card = QFrame(self)
-        self.card.setObjectName("summaryCard")
-        self.card.setStyleSheet("""
-            QFrame#summaryCard {
-                background-color: #ffffff;
-                border: 1px solid #e2e8f0;
-                border-radius: 20px;
-            }
-        """)
-
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(24)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QColor(15, 23, 42, 45))
-        self.card.setGraphicsEffect(shadow)
-
-        card_layout = QVBoxLayout(self.card)
-        card_layout.setContentsMargins(14, 12, 14, 12)
-        card_layout.setSpacing(10)
-
-        # Header Row
-        header = QHBoxLayout()
-        header.setSpacing(8)
-
-        self.icon_badge = QLabel("➤")
-        self.icon_badge.setStyleSheet("""
-            background-color: #ede9fe;
-            color: #7c3aed;
-            font-size: 11px;
-            font-weight: bold;
-            border-radius: 11px;
-            padding: 3px 6px;
-        """)
-        header.addWidget(self.icon_badge)
-
-        self.title_lbl = QLabel("Scout Summary")
-        self.title_lbl.setStyleSheet(
-            "font-family: 'Segoe UI'; font-size: 11px; font-weight: bold; color: #4c1d95;"
-        )
-        header.addWidget(self.title_lbl)
-
-        header.addStretch(1)
-
-        self.btn_copy = QPushButton("Copy")
-        self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_copy.setStyleSheet("""
-            QPushButton {
-                background: #f1f5f9;
-                color: #475569;
-                border: none;
-                border-radius: 10px;
-                padding: 4px 8px;
-                font-size: 10px;
-            }
-            QPushButton:hover { background: #e2e8f0; }
-        """)
-        self.btn_copy.clicked.connect(self._copy_text)
-        header.addWidget(self.btn_copy)
-
-        btn_close = QPushButton("✕")
-        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_close.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #94a3b8;
-                border: none;
-                font-size: 11px;
-                font-weight: bold;
-                padding: 2px 4px;
-            }
-            QPushButton:hover { color: #0f172a; }
-        """)
-        btn_close.clicked.connect(self.hide)
-        header.addWidget(btn_close)
-        card_layout.addLayout(header)
-
-        # Divider
-        divider = QFrame()
-        divider.setFrameShape(QFrame.Shape.HLine)
-        divider.setStyleSheet("background-color: #f1f5f9; max-height: 1px;")
-        card_layout.addWidget(divider)
-
-        # Summary Body
-        self.body_lbl = QLabel()
-        self.body_lbl.setWordWrap(True)
-        self.body_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.body_lbl.setStyleSheet("""
-            font-family: 'Segoe UI';
-            font-size: 11px;
-            color: #1e293b;
-            line-height: 1.4;
-            padding: 2px 0px;
-        """)
-        card_layout.addWidget(self.body_lbl)
-
-        # Footer Actions
-        footer = QHBoxLayout()
-        footer.setSpacing(6)
-
-        btn_talk = QPushButton("🎙 Talk Again")
-        btn_talk.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_talk.setStyleSheet("""
-            QPushButton {
-                background-color: #ede9fe;
-                color: #6d28d9;
-                font-family: 'Segoe UI';
-                font-size: 10px;
-                font-weight: bold;
-                border: none;
-                border-radius: 12px;
-                padding: 5px 10px;
-            }
-            QPushButton:hover { background-color: #ddd6fe; }
-        """)
-        btn_talk.clicked.connect(self._on_talk_again)
-        footer.addWidget(btn_talk)
-
-        btn_reply = QPushButton("⌨ Type Reply")
-        btn_reply.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_reply.setStyleSheet("""
-            QPushButton {
-                background-color: #f8fafc;
-                color: #475569;
-                font-family: 'Segoe UI';
-                font-size: 10px;
-                border: 1px solid #e2e8f0;
-                border-radius: 12px;
-                padding: 4px 10px;
-            }
-            QPushButton:hover { background-color: #f1f5f9; }
-        """)
-        btn_reply.clicked.connect(self._on_reply)
-        footer.addWidget(btn_reply)
-
-        footer.addStretch(1)
-        card_layout.addLayout(footer)
-
-        outer.addWidget(self.card)
-
-        # Auto-dismiss timer (25s)
-        self.dismiss_timer = QTimer(self)
-        self.dismiss_timer.setSingleShot(True)
-        self.dismiss_timer.timeout.connect(self.hide)
-
-    def show_summary(
-        self, title: str, text: str, *, error: bool = False, anchor_rect: QRect | None = None
-    ) -> None:
-        self.title_lbl.setText(title)
-        self.body_lbl.setText(text.strip() or "(no response)")
-        if error:
-            self.icon_badge.setText("⚠️")
-            self.icon_badge.setStyleSheet(
-                "background-color: #fee2e2; color: #dc2626; border-radius: 11px; padding: 3px 6px;"
-            )
-            self.title_lbl.setStyleSheet(
-                "font-family: 'Segoe UI'; font-size: 11px; font-weight: bold; color: #dc2626;"
-            )
-        else:
-            self.icon_badge.setText("➤")
-            self.icon_badge.setStyleSheet(
-                "background-color: #ede9fe; color: #7c3aed; border-radius: 11px; padding: 3px 6px;"
-            )
-            self.title_lbl.setStyleSheet(
-                "font-family: 'Segoe UI'; font-size: 11px; font-weight: bold; color: #4c1d95;"
-            )
-
-        self.btn_copy.setText("Copy")
-        self.adjustSize()
-
-        if anchor_rect:
-            screen = QApplication.primaryScreen().geometry()
-            w = self.width()
-            h = self.height()
-            x = anchor_rect.x() + (anchor_rect.width() - w) // 2
-            x = max(10, min(x, screen.width() - w - 10))
-            y = anchor_rect.y() - h - 6
-            if y < 20:
-                y = anchor_rect.y() + anchor_rect.height() + 6
-            y = max(10, min(y, screen.height() - h - 10))
-            self.move(x, y)
-
-        self.show()
-        force_foreground_window(int(self.winId()))
-        self.dismiss_timer.start(25000)
-
-    def _copy_text(self) -> None:
-        clipboard = QApplication.clipboard()
-        clipboard.setText(self.body_lbl.text())
-        self.btn_copy.setText("✓ Copied")
-
-    def _on_talk_again(self) -> None:
-        self.hide()
-        self.talk_again_requested.emit()
-
-    def _on_reply(self) -> None:
-        self.hide()
-        self.reply_requested.emit()
 
 
 # ----------------------------------------------------------------------
@@ -642,12 +236,17 @@ class ScoutOverlayWindow(QWidget):
 
     sig_agent_chunk = pyqtSignal(str)
     sig_proactive = pyqtSignal(str, str)
+    sig_wake = pyqtSignal()
     # Background threads must never touch widgets directly. These queued
     # signals are the only path from the voice worker / agent hooks to the UI.
     sig_ui_state = pyqtSignal(str, str)
     sig_ui_error = pyqtSignal(str, str)
     sig_agent_request = pyqtSignal(str, int)
     sig_speech_done = pyqtSignal(int)
+    sig_mic_level = pyqtSignal(float)
+    sig_utterance = pyqtSignal(str)
+    sig_step = pyqtSignal(str)
+    sig_step_done = pyqtSignal(bool)
 
     def __init__(
         self,
@@ -671,24 +270,24 @@ class ScoutOverlayWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setWindowOpacity(self.opacity)
 
-        # Asset pixmaps
-        self.logo_pixmap: QPixmap | None = None
-        self.orb_pixmap: QPixmap | None = None
-        self._load_assets()
-
         # State
-        self.view_mode = "compact"  # compact, expanded, orbit, drawer
+        self.view_mode = "compact"  # compact, expanded, drawer (expanded with the input focused)
         self.state = "idle"  # idle, listening, thinking, acting, success, error, cancelled
         self.active_tool = ""
         self.history: list[Turn] = []
         self._drag_pos = QPoint()
+        self._dragged = False
         self._stream_buffer = ""
         # Incremented by Stop so voice work started before the stop is discarded.
         self._stop_epoch = 0
         # Invalidates a late TTS completion when a newer run or stop happens.
         self._speech_epoch = 0
+        self._record_cancel: threading.Event | None = None
+        self._command_history: list[str] = []
+        self._history_index = -1
 
         # Approver & Agent: confirmations are shown in the overlay by default.
         self.approver = OverlayApprover(self)
@@ -702,18 +301,25 @@ class ScoutOverlayWindow(QWidget):
             settings=settings,
             hooks=AgentHooks(
                 on_model_call=lambda _step: self.sig_ui_state.emit("thinking", ""),
-                on_tool_start=lambda call: self.sig_ui_state.emit("acting", call.name),
+                on_tool_start=self._on_tool_start,
+                on_tool_result=self._on_tool_result,
                 on_model_chunk=self.sig_agent_chunk.emit,
             ),
             approver=self.approver,
         )
+        self.agent.system_prompt += VOICE_NOTE
         self.sig_agent_chunk.connect(self._on_agent_chunk, Qt.ConnectionType.QueuedConnection)
         self.sig_ui_state.connect(self._set_state, Qt.ConnectionType.QueuedConnection)
-        self.sig_ui_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
-        self.sig_agent_request.connect(
-            self._on_voice_request, Qt.ConnectionType.QueuedConnection
+        self.sig_step.connect(
+            lambda text: self.panel.add_step(text), Qt.ConnectionType.QueuedConnection
         )
+        self.sig_step_done.connect(
+            lambda ok: self.panel.finish_step(ok), Qt.ConnectionType.QueuedConnection
+        )
+        self.sig_ui_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
+        self.sig_agent_request.connect(self._on_voice_request, Qt.ConnectionType.QueuedConnection)
         self.sig_speech_done.connect(self._on_speech_done, Qt.ConnectionType.QueuedConnection)
+        self.sig_mic_level.connect(self._on_mic_level, Qt.ConnectionType.QueuedConnection)
 
         # Agent background worker thread
         self.worker = AgentWorker(self.agent, self)
@@ -722,20 +328,18 @@ class ScoutOverlayWindow(QWidget):
         self.worker.sig_error.connect(self._on_worker_error)
         self.worker.sig_cancelled.connect(self._on_worker_cancelled)
 
-        # Summary window
-        self.summary_win = SummaryCard()
-        self.summary_win.talk_again_requested.connect(self.start_voice)
-        self.summary_win.reply_requested.connect(lambda: self.set_view_mode("drawer"))
-
         # Desktop character. It only listens to state changes; if it fails the
         # assistant keeps working.
         self.companion: ScoutCompanionWindow | None = None
         if enable_companion:
             with contextlib.suppress(Exception):
                 self.companion = ScoutCompanionWindow(settings.data_dir)
+                self.companion.set_voiceover_enabled(bool(settings.speak_replies))
                 self.companion.summon_requested.connect(self.wake_and_listen)
                 self.companion.quit_requested.connect(self.close)
                 self.companion.stop_requested.connect(self.emergency_stop)
+                self.companion.type_requested.connect(self._open_type_drawer)
+                self.companion.voiceover_toggled.connect(self.toggle_speak_replies)
 
         # Returns transient success/error states to rest without disturbing a new run.
         self._settle_timer = QTimer(self)
@@ -756,6 +360,20 @@ class ScoutOverlayWindow(QWidget):
         # Position window
         self._place_window()
 
+        self.sig_wake.connect(self._do_wake_and_listen, Qt.ConnectionType.QueuedConnection)
+
+        # Conversation mode: after the wake phrase the mic stays open and every
+        # sentence is a task; tasks said while Scout works wait in a queue.
+        self._conversation = False
+        self._task_queue: list[str] = []
+        self._approval_open = False
+        self._wake_warned = False
+        self._speech_quiet_at = 0.0
+        self._conv_timer = QTimer(self)
+        self._conv_timer.setSingleShot(True)
+        self._conv_timer.timeout.connect(self._on_conversation_idle)
+        self.sig_utterance.connect(self._on_utterance_text, Qt.ConnectionType.QueuedConnection)
+
         # Background Listeners (Wake Word & Hotkey)
         self.hotkey_listener: GlobalHotkeyListener | None = None
         self.wake_listener: WakeWordListener | None = None
@@ -768,9 +386,20 @@ class ScoutOverlayWindow(QWidget):
                 self.wake_listener = WakeWordListener(
                     self.wake_and_listen,
                     provider=transcription_provider(self.settings, self.provider),
+                    wake_words=tuple(self.settings.wake_words),
+                    min_confidence=self.settings.wake_min_confidence,
+                    is_busy=lambda: self.state == "speaking",
                     local_only=not self.settings.wake_cloud_fallback,
+                    device=mic_device(self.settings.mic_device),
+                    silence_seconds=self.settings.voice_silence_seconds,
                 )
                 self.wake_listener.start()
+        # Say plainly whether the wake phrase can work; recheck once the mic has opened.
+        self._report_wake_status()
+        self._wake_status_timer = QTimer(self)
+        self._wake_status_timer.setSingleShot(True)
+        self._wake_status_timer.timeout.connect(self._report_wake_status)
+        self._wake_status_timer.start(4000)
 
         # Opt-in proactive monitor. It samples on its own daemon thread and
         # reports through a queued signal, so screen OCR never blocks the UI.
@@ -783,445 +412,100 @@ class ScoutOverlayWindow(QWidget):
                     self._on_proactive_alert, Qt.ConnectionType.QueuedConnection
                 )
                 self.monitor = BackgroundMonitor.from_settings(settings)
-                self.monitor.start(
-                    lambda alert: self.sig_proactive.emit(alert.title, alert.text)
-                )
+                self.monitor.start(lambda alert: self.sig_proactive.emit(alert.title, alert.text))
 
         if auto_listen:
             QTimer.singleShot(400, self.wake_and_listen)
 
-    # ------------------------------------------------------------------ Assets
-
-    def _load_assets(self) -> None:
-        if ICON_PNG_PATH.exists():
-            self.logo_pixmap = QPixmap(str(ICON_PNG_PATH)).scaled(
-                32,
-                32,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self.logo_mid_pixmap = QPixmap(str(ICON_PNG_PATH)).scaled(
-                48,
-                48,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        else:
-            self.logo_pixmap = None
-            self.logo_mid_pixmap = None
-
-        if ORB_PNG_PATH.exists():
-            self.orb_pixmap = QPixmap(str(ORB_PNG_PATH)).scaled(
-                90,
-                90,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        else:
-            self.orb_pixmap = None
-
     # ------------------------------------------------------------------ UI Layout
 
     def _build_ui(self) -> None:
-        # Master outer layout has padding for the Gaussian drop-shadow
+        # The margin leaves room for the drop shadow.
         self.master_layout = QVBoxLayout(self)
-        self.master_layout.setContentsMargins(16, 16, 16, 16)
-
-        # Central Card
+        self.master_layout.setContentsMargins(SHADOW, SHADOW, SHADOW, SHADOW)
         self.card = QFrame(self)
         self.card.setObjectName("scoutCard")
-
-        self.shadow = QGraphicsDropShadowEffect(self.card)
-        self.shadow.setBlurRadius(24)
-        self.shadow.setOffset(0, 6)
-        self.shadow.setColor(QColor(15, 23, 42, 45))
-        self.card.setGraphicsEffect(self.shadow)
-
-        self.card_layout = QVBoxLayout(self.card)
-        self.card_layout.setContentsMargins(0, 0, 0, 0)
-        self.card_layout.setSpacing(0)
-
-        # 1. Compact View Container (Reference Image 2)
-        self.compact_widget = QWidget(self.card)
-        comp_layout = QHBoxLayout(self.compact_widget)
-        comp_layout.setContentsMargins(14, 8, 14, 8)
-        comp_layout.setSpacing(10)
-
-        # Left circular logo badge
-        self.btn_logo = QPushButton()
-        self.btn_logo.setFixedSize(34, 34)
-        self.btn_logo.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self.logo_pixmap:
-            self.btn_logo.setIcon(QIcon(self.logo_pixmap))
-            self.btn_logo.setIconSize(QSize(30, 30))
-        self.btn_logo.setStyleSheet("QPushButton { background: transparent; border: none; }")
-        self.btn_logo.clicked.connect(self._toggle_expand)
-        comp_layout.addWidget(self.btn_logo)
-
-        # Status text
-        self.status_lbl = QLabel(f"{self.label} · Ready")
-        self.status_lbl.setStyleSheet("""
-            QLabel {
-                font-family: 'Segoe UI';
-                font-size: 11px;
-                font-weight: 600;
-                color: #0f172a;
-            }
-        """)
-        comp_layout.addWidget(self.status_lbl)
-
-        comp_layout.addStretch(1)
-
-        # Animated purple waveform bars
-        self.wave_widget = WaveformWidget(self.compact_widget)
-        comp_layout.addWidget(self.wave_widget)
-
-        # Emergency stop: always available, even in the compact pill.
-        btn_stop = QPushButton("■")
-        btn_stop.setFixedSize(22, 22)
-        btn_stop.setToolTip("Stop Scout (Esc in approval dialogs)")
-        btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_stop.setStyleSheet("""
-            QPushButton {
-                background-color: #fef2f2;
-                color: #dc2626;
-                border: 1px solid #fecaca;
-                border-radius: 11px;
-                font-size: 8px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #fee2e2; color: #b91c1c; }
-        """)
-        btn_stop.clicked.connect(self.emergency_stop)
-        comp_layout.addWidget(btn_stop)
-
-        # Right circular dismiss button (✕)
-        btn_close = QPushButton("✕")
-        btn_close.setFixedSize(22, 22)
-        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_close.setStyleSheet("""
-            QPushButton {
-                background-color: #f1f5f9;
-                color: #64748b;
-                border: 1px solid #e2e8f0;
-                border-radius: 11px;
-                font-size: 9px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #e2e8f0; color: #0f172a; }
-        """)
-        btn_close.clicked.connect(self.close)
-        comp_layout.addWidget(btn_close)
-
-        self.card_layout.addWidget(self.compact_widget)
-
-        # 2. Drawer View Container (Inline Text Input)
-        self.drawer_widget = QWidget(self.card)
-        drawer_layout = QHBoxLayout(self.drawer_widget)
-        drawer_layout.setContentsMargins(14, 8, 14, 12)
-        drawer_layout.setSpacing(8)
-
-        self.input_entry = QLineEdit()
-        self.input_entry.setPlaceholderText("Ask Scout anything...")
-        self.input_entry.setStyleSheet("""
-            QLineEdit {
-                background-color: #f8fafc;
-                border: 1px solid #cbd5e1;
-                border-radius: 14px;
-                padding: 6px 12px;
-                font-family: 'Segoe UI';
-                font-size: 10px;
-                color: #0f172a;
-            }
-            QLineEdit:focus { border: 1px solid #8b5cf6; }
-        """)
-        self.input_entry.returnPressed.connect(self._on_entry_submit)
-        drawer_layout.addWidget(self.input_entry)
-
-        btn_send = QPushButton("➤")
-        btn_send.setFixedSize(28, 28)
-        btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_send.setStyleSheet("""
-            QPushButton {
-                background-color: #8b5cf6;
-                color: #ffffff;
-                border: none;
-                border-radius: 14px;
-                font-size: 10px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #7c3aed; }
-        """)
-        btn_send.clicked.connect(self._on_entry_submit)
-        drawer_layout.addWidget(btn_send)
-
-        self.drawer_widget.hide()
-        self.card_layout.addWidget(self.drawer_widget)
-
-        # 3. Expanded HUD Container (Reference Image 3)
-        self.expanded_widget = QWidget(self.card)
-        exp_layout = QVBoxLayout(self.expanded_widget)
-        exp_layout.setContentsMargins(14, 14, 14, 14)
-        exp_layout.setSpacing(6)
-
-        # Header with close
-        exp_header = QHBoxLayout()
-        exp_header.addStretch(1)
-        btn_hud_close = QPushButton("✕")
-        btn_hud_close.setFixedSize(22, 22)
-        btn_hud_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_hud_close.setStyleSheet("""
-            QPushButton {
-                background-color: #f1f5f9;
-                color: #64748b;
-                border: 1px solid #e2e8f0;
-                border-radius: 11px;
-                font-size: 9px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #e2e8f0; color: #0f172a; }
-        """)
-        btn_hud_close.clicked.connect(lambda: self.set_view_mode("compact"))
-        exp_header.addWidget(btn_hud_close)
-        exp_layout.addLayout(exp_header)
-
-        # Center Holographic Orb
-        orb_box = QHBoxLayout()
-        orb_box.addStretch(1)
-        self.orb_widget = OrbWidget(self.orb_pixmap, self.expanded_widget)
-        orb_box.addWidget(self.orb_widget)
-        orb_box.addStretch(1)
-        exp_layout.addLayout(orb_box)
-
-        # Title: Scout
-        self.hud_title = QLabel(self.label)
-        self.hud_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hud_title.setStyleSheet(
-            "font-family: 'Segoe UI'; font-size: 13px; font-weight: bold; color: #0f172a;"
+        self.card.setStyleSheet(
+            f"QFrame#scoutCard {{ background: {INK}; border: 1px solid {LINE};"
+            " border-radius: 18px; }"
         )
-        exp_layout.addWidget(self.hud_title)
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 120))
+        self.card.setGraphicsEffect(shadow)
+        card_layout = QVBoxLayout(self.card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
 
-        # Subtitle: Listening...
-        self.hud_subtitle = QLabel("Ready")
-        self.hud_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hud_subtitle.setStyleSheet("font-family: 'Segoe UI'; font-size: 10px; color: #64748b;")
-        exp_layout.addWidget(self.hud_subtitle)
+        self.pill = ScoutPill(self.card)
+        self.pill.stop_clicked.connect(self.emergency_stop)
+        self.pill.hide_clicked.connect(self.dismiss)
+        self.status_lbl = self.pill.status_lbl
+        card_layout.addWidget(self.pill)
 
-        exp_layout.addSpacing(8)
-
-        # Bottom Dock (Capsule Container)
-        dock_box = QHBoxLayout()
-        dock_box.addStretch(1)
-
-        dock_frame = QFrame()
-        dock_frame.setStyleSheet("""
-            QFrame {
-                background-color: #f8fafc;
-                border: 1px solid #e2e8f0;
-                border-radius: 20px;
-            }
-        """)
-        dock_layout = QHBoxLayout(dock_frame)
-        dock_layout.setContentsMargins(12, 4, 12, 4)
-        dock_layout.setSpacing(16)
-
-        # Button 1: Keyboard (Type)
-        btn_kb = QPushButton("⌨")
-        btn_kb.setFixedSize(32, 32)
-        btn_kb.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_kb.setStyleSheet("""
-            QPushButton {
-                background-color: #ffffff;
-                color: #475569;
-                border: 1px solid #e2e8f0;
-                border-radius: 16px;
-                font-family: 'Segoe UI Emoji';
-                font-size: 11px;
-            }
-            QPushButton:hover { background-color: #f1f5f9; }
-        """)
-        btn_kb.clicked.connect(lambda: self.set_view_mode("drawer"))
-        dock_layout.addWidget(btn_kb)
-
-        # Button 2: Glowing Purple Mic (Talk)
-        btn_mic = QPushButton("🎙")
-        btn_mic.setFixedSize(40, 40)
-        btn_mic.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_mic.setStyleSheet("""
-            QPushButton {
-                background-color: #8b5cf6;
-                color: #ffffff;
-                border: 2px solid #c4b5fd;
-                border-radius: 20px;
-                font-family: 'Segoe UI Emoji';
-                font-size: 13px;
-            }
-            QPushButton:hover { background-color: #7c3aed; }
-        """)
-        btn_mic.clicked.connect(self.start_voice)
-        dock_layout.addWidget(btn_mic)
-
-        # Button 3: Emergency Stop
-        btn_stop = QPushButton("■")
-        btn_stop.setFixedSize(32, 32)
-        btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_stop.setToolTip("Stop Scout")
-        btn_stop.setStyleSheet("""
-            QPushButton {
-                background-color: #fef2f2;
-                color: #dc2626;
-                border: 1px solid #fecaca;
-                border-radius: 16px;
-                font-size: 9px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #fee2e2; color: #b91c1c; }
-        """)
-        btn_stop.clicked.connect(self.emergency_stop)
-        dock_layout.addWidget(btn_stop)
-
-        # Button 4: Settings / Capabilities (Reference Image 1)
-        btn_caps = QPushButton("⚙")
-        btn_caps.setFixedSize(32, 32)
-        btn_caps.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_caps.setStyleSheet("""
-            QPushButton {
-                background-color: #ffffff;
-                color: #475569;
-                border: 1px solid #e2e8f0;
-                border-radius: 16px;
-                font-family: 'Segoe UI Emoji';
-                font-size: 11px;
-            }
-            QPushButton:hover { background-color: #f1f5f9; }
-        """)
-        btn_caps.clicked.connect(lambda: self.set_view_mode("orbit"))
-        dock_layout.addWidget(btn_caps)
-
-        dock_box.addWidget(dock_frame)
-        dock_box.addStretch(1)
-        exp_layout.addLayout(dock_box)
-
-        self.expanded_widget.hide()
-        self.card_layout.addWidget(self.expanded_widget)
-
-        # 4. Capabilities Orbit Container (Reference Image 1)
-        self.orbit_widget = QWidget(self.card)
-        orb_layout = QVBoxLayout(self.orbit_widget)
-        orb_layout.setContentsMargins(14, 12, 14, 12)
-        orb_layout.setSpacing(6)
-
-        # Header: Back button & Title
-        orb_header = QHBoxLayout()
-        btn_back = QPushButton("← Back")
-        btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_back.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #6366f1;
-                font-family: 'Segoe UI';
-                font-size: 10px;
-                font-weight: bold;
-                border: none;
-            }
-            QPushButton:hover { color: #4338ca; }
-        """)
-        btn_back.clicked.connect(lambda: self.set_view_mode("expanded"))
-        orb_header.addWidget(btn_back)
-
-        orb_header.addStretch(1)
-
-        orb_title = QLabel("Scout Capabilities")
-        orb_title.setStyleSheet(
-            "font-family: 'Segoe UI'; font-size: 11px; font-weight: bold; color: #0f172a;"
-        )
-        orb_header.addWidget(orb_title)
-
-        orb_header.addStretch(1)
-
-        btn_orb_close = QPushButton("✕")
-        btn_orb_close.setFixedSize(20, 20)
-        btn_orb_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_orb_close.setStyleSheet("""
-            QPushButton {
-                background-color: #f1f5f9;
-                color: #64748b;
-                border: 1px solid #e2e8f0;
-                border-radius: 10px;
-                font-size: 9px;
-            }
-            QPushButton:hover { background-color: #e2e8f0; color: #0f172a; }
-        """)
-        btn_orb_close.clicked.connect(lambda: self.set_view_mode("compact"))
-        orb_header.addWidget(btn_orb_close)
-        orb_layout.addLayout(orb_header)
-
-        # Orbit canvas
-        self.orbit_canvas = OrbitWidget(self.logo_mid_pixmap, self.orbit_widget)
-        self.orbit_canvas.node_selected.connect(self._on_orbit_node_selected)
-        orb_layout.addWidget(self.orbit_canvas, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        # Description banner
-        access = "Full access" if self.settings.full_access else "Approvals enabled"
-        self.orbit_desc_lbl = QLabel(f"5 Capability Groups · {access}")
-        self.orbit_desc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.orbit_desc_lbl.setStyleSheet("""
-            background-color: #f8fafc;
-            border: 1px solid #e2e8f0;
-            border-radius: 12px;
-            padding: 6px 12px;
-            font-family: 'Segoe UI';
-            font-size: 9px;
-            color: #475569;
-        """)
-        orb_layout.addWidget(self.orbit_desc_lbl)
-
-        self.orbit_widget.hide()
-        self.card_layout.addWidget(self.orbit_widget)
+        self.panel = ScoutPanel(self.card)
+        self.panel.hide()
+        self.panel.submitted.connect(self._on_entry_submit)
+        self.panel.example_chosen.connect(self._start_agent_request)
+        self.panel.mic_clicked.connect(self.start_voice)
+        self.panel.stop_clicked.connect(self.emergency_stop)
+        self.panel.hide_clicked.connect(self.dismiss)
+        self.panel.voice_toggled.connect(self.toggle_speak_replies)
+        self.panel.read_requested.connect(self._speak_text)
+        self.panel.content_changed.connect(self._fit)
+        self.panel.set_voice(bool(self.settings.speak_replies))
+        self.input_entry = self.panel.input_entry
+        self.input_entry.installEventFilter(self)
+        card_layout.addWidget(self.panel)
 
         self.master_layout.addWidget(self.card)
-        self._update_card_style()
-
-    def _update_card_style(self) -> None:
-        """Apply CSS styling matching mode and state."""
-        border_color = CARD_BORDER_ACTIVE if self.state == "listening" else CARD_BORDER
-        radius = 28 if self.view_mode == "compact" else 26
-        self.card.setStyleSheet(f"""
-            QFrame#scoutCard {{
-                background-color: {CARD_BG};
-                border: 1px solid {border_color};
-                border-radius: {radius}px;
-            }}
-        """)
+        self._set_state("idle", "")
 
     # ------------------------------------------------------------------ View Mode Transitions
 
     def set_view_mode(self, mode: str) -> None:
-        """Switch between Compact Pill, Expanded HUD, Orbit View, and Input Drawer."""
+        """Switch between the compact pill and the panel ("drawer" also focuses the input)."""
         self.view_mode = mode
-
-        # Toggle containers
-        self.compact_widget.setVisible(mode in ("compact", "drawer"))
-        self.drawer_widget.setVisible(mode == "drawer")
-        self.expanded_widget.setVisible(mode == "expanded")
-        self.orbit_widget.setVisible(mode == "orbit")
-
-        if mode == "compact":
-            self.setFixedSize(352, 88)
-        elif mode == "drawer":
-            self.setFixedSize(352, 136)
+        self.pill.setVisible(mode == "compact")
+        self.panel.setVisible(mode != "compact")
+        self._fit()
+        if mode == "drawer":
             self.input_entry.setFocus()
-        elif mode == "expanded" or mode == "orbit":
-            self.setFixedSize(372, 362)
 
-        self._update_card_style()
-        self._save_position()
+    def _fit(self) -> None:
+        """Size the window to its content, growing away from the nearest screen edge."""
+        content = self.pill if self.view_mode == "compact" else self.panel
+        content.ensurePolished()
+        content.layout().activate()
+        width = content.width()
+        height = (
+            content.height()
+            if self.view_mode == "compact"
+            else max(
+                content.layout().heightForWidth(width), content.layout().minimumSize().height()
+            )
+        )
+        old = self.geometry()
+        area = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        self.setFixedSize(width + 2 * SHADOW + 2, height + 2 * SHADOW + 2)
+        x, y = old.x(), old.y()
+        if old.center().x() > area.center().x():
+            x = old.right() + 1 - self.width()
+        if old.center().y() > area.center().y():
+            y = old.bottom() + 1 - self.height()
+        x = max(area.left(), min(x, area.right() + 1 - self.width()))
+        y = max(area.top(), min(y, area.bottom() + 1 - self.height()))
+        self.move(x, y)
 
     def _toggle_expand(self) -> None:
-        if self.view_mode == "compact":
-            self.set_view_mode("expanded")
-        else:
-            self.set_view_mode("compact")
+        self.set_view_mode("expanded" if self.view_mode == "compact" else "compact")
+
+    def dismiss(self) -> None:
+        """Hide to the tray. The wake phrase keeps listening; only Quit ends Scout."""
+        self._end_conversation()
+        self.hide()
+        if self.companion is not None:
+            self.companion.hide()
 
     def _toggle_companion(self) -> None:
         if self.companion is None:
@@ -1232,43 +516,237 @@ class ScoutOverlayWindow(QWidget):
             self.companion.show()
             self.companion.raise_()
 
-    def _on_orbit_node_selected(self, label: str, desc: str) -> None:
-        self.orbit_desc_lbl.setText(f"{label}: {desc}")
-
     # ------------------------------------------------------------------ Pop-Up On Wake & Hotkey
 
     def wake_and_listen(self) -> None:
-        """Summon Scout prominently to the front and begin active voice listening."""
-        QTimer.singleShot(0, self._do_wake_and_listen)
+        """Summon Scout prominently to the front and begin active voice listening.
+
+        Called from the wake-word and hotkey threads. QTimer.singleShot never
+        fires from a thread without a Qt event loop, so go through a queued
+        signal, which Qt delivers on the GUI thread.
+        """
+        self.sig_wake.emit()
 
     def _do_wake_and_listen(self) -> None:
+        if not self.worker.isRunning() and not self._conversation:
+            self.panel.clear_task()  # a fresh start, not the previous answer
+        self.set_view_mode("expanded")
+        self.show()
+        raise_window(int(self.winId()))
+        if self.companion is not None:
+            self.companion.show()
+        self.start_voice()
+
+    def _open_type_drawer(self) -> None:
         self.show()
         force_foreground_window(int(self.winId()))
-        # Expand prominently into the assistant HUD!
-        self.set_view_mode("expanded")
-        self.start_voice()
+        self.set_view_mode("drawer")
+
+    def toggle_speak_replies(self) -> None:
+        """Toggle spoken voiceover replies on or off without restarting Scout."""
+        enabled = not bool(getattr(self.settings, "speak_replies", False))
+        self.settings = self.settings.model_copy(update={"speak_replies": enabled})
+        if not enabled:
+            self._stop_active_speech()
+        self.panel.set_voice(enabled)
+        if self.companion is not None:
+            self.companion.set_voiceover_enabled(enabled)
+        self.panel.hint_lbl.setText(f"Answers read aloud: {'on' if enabled else 'off'}")
+
+    def _stop_active_speech(self) -> None:
+        self._speech_epoch += 1
+        with contextlib.suppress(Exception):
+            stop_speaking()
+
+    def _speak_text(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned or cleaned == "(no response)":
+            return
+        self._stop_active_speech()
+        self._settle_timer.stop()
+        self._set_state("speaking", "")
+        epoch = self._speech_epoch
+        threading.Thread(
+            target=self._speak_worker,
+            args=(cleaned, epoch),
+            daemon=True,
+        ).start()
+
+    def _on_mic_level(self, level: float) -> None:
+        if self.state == "listening":
+            self.panel.dial.set_level(level)
+            self.pill.dial.set_level(level)
+            if self.companion is not None:
+                self.companion.set_mic_level(level)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "input_entry", None) and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key == Qt.Key.Key_Up and self._command_history:
+                if self._history_index == -1:
+                    self._history_index = len(self._command_history) - 1
+                elif self._history_index > 0:
+                    self._history_index -= 1
+                self.input_entry.setText(self._command_history[self._history_index])
+                return True
+            if key == Qt.Key.Key_Down and self._command_history:
+                if self._history_index == -1:
+                    return False
+                if self._history_index < len(self._command_history) - 1:
+                    self._history_index += 1
+                    self.input_entry.setText(self._command_history[self._history_index])
+                else:
+                    self._history_index = -1
+                    self.input_entry.clear()
+                return True
+        return super().eventFilter(obj, event)
 
     # ------------------------------------------------------------------ Voice & Execution
 
     def start_voice(self) -> None:
-        """Start microphone recording and pass to agent."""
+        """Start microphone recording and pass to agent (interrupts active speech)."""
+        if self.wake_listener and self.wake_listener.continuous:
+            # One always-open mic: no recorder to switch on and off per request.
+            if self.state == "speaking":
+                self._stop_active_speech()
+            self._begin_conversation()
+            return
         if self.worker.isRunning():
             return
         if self.state == "speaking":
-            # Recording now would capture Scout's own voice.
-            return
+            # Allow seamless barge-in: silence Scout before recording the user.
+            self._stop_active_speech()
         self._settle_timer.stop()
         if self.wake_listener:
             self.wake_listener.pause()
+        if self._record_cancel is not None:
+            self._record_cancel.set()
+        cancel_event = threading.Event()
+        self._record_cancel = cancel_event
         self._set_state("listening", "")
         epoch = self._stop_epoch
-        threading.Thread(target=self._voice_record_worker, args=(epoch,), daemon=True).start()
+        threading.Thread(
+            target=self._voice_record_worker,
+            args=(epoch, cancel_event),
+            daemon=True,
+        ).start()
 
-    def _voice_record_worker(self, epoch: int) -> None:
+    def _report_wake_status(self) -> None:
+        listener = self.wake_listener
+        status = listener.status if listener else "Wake word off · hotkey Ctrl+Alt+S"
+        logger.info("%s", status)
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.setToolTip(f"Scout · {status}")
+        if listener is not None and not listener.available and not self._wake_warned:
+            self._wake_warned = True
+            self.panel.hint_lbl.setText(status)
+            self.status_lbl.setText("Wake word is off")
+            if tray is not None:
+                tray.showMessage("Scout can't hear its wake word", status)
+
+    def _begin_conversation(self) -> None:
+        if self.wake_listener is None:
+            return
+        self._conversation = True
+        self.wake_listener.start_conversation(self._on_utterance_audio, self.sig_mic_level.emit)
+        self._conv_timer.start(CONVERSATION_IDLE_MS)
+        if not self.worker.isRunning() and self.state != "speaking":
+            self._settle_timer.stop()
+            self._set_state("listening", "")
+
+    def _end_conversation(self) -> None:
+        """Back to waiting for the wake phrase; the mic stream stays open for it."""
+        self._conversation = False
+        self._conv_timer.stop()
+        self._task_queue.clear()
+        if self.wake_listener:
+            self.wake_listener.end_conversation()
+        if not self.worker.isRunning():
+            self._set_state("idle", "")
+        self.set_view_mode("compact")
+
+    def _on_conversation_idle(self) -> None:
+        busy = self.worker.isRunning() or self.state == "speaking" or self._task_queue
+        if busy or self.underMouse() or self.input_entry.text():
+            self._conv_timer.start(CONVERSATION_IDLE_MS)
+            return
+        self._end_conversation()
+
+    def _on_utterance_audio(self, pcm: bytes) -> None:
+        """A sentence from the always-open mic (detector thread)."""
+        if self.state == "speaking" or time.monotonic() < self._speech_quiet_at:
+            return  # Scout's own voice coming back through the speakers
+        threading.Thread(target=self._transcribe_utterance, args=(pcm,), daemon=True).start()
+
+    def _transcribe_utterance(self, pcm: bytes) -> None:
+        try:
+            recording = Recording(wav=encode_wav(pcm), duration=len(pcm) / (SAMPLERATE * 2))
+            text = clean_transcript(transcribe_recording(self.settings, self.provider, recording))
+        except NoSpeechError:
+            return
+        except Exception as exc:
+            logger.warning("utterance transcription failed: %s", exc)
+            self.sig_ui_error.emit("I could not hear that", str(exc))
+            return
+        text = strip_wake(text)
+        if text and not is_hallucination(text):
+            self.sig_utterance.emit(text)
+
+    def _on_utterance_text(self, text: str) -> None:
+        if not self._conversation:
+            return
+        busy = self.worker.isRunning()
+        if is_goodbye(text):
+            self._end_conversation()
+            return
+        if is_stop(text):
+            self._task_queue.clear()
+            if busy:
+                self.emergency_stop()
+            self._show_queue()
+            return
+        if self._approval_open:
+            return  # answer the approval dialog first
+        if busy:
+            if len(self._task_queue) >= MAX_QUEUED_TASKS:
+                self.panel.hint_lbl.setText(f"Queue is full. Not added: “{text}”")
+                return
+            self._task_queue.append(text)
+            self._show_queue()
+            return
+        self._start_agent_request(text)
+
+    def _show_queue(self) -> None:
+        self._set_state(self.state, self.active_tool)
+
+    def _on_tool_start(self, call) -> None:  # noqa: ANN001 - agent thread
+        if call.name not in HIDDEN_TOOLS:
+            label = describe_step(call.name, call.arguments)
+            self.sig_step.emit(label)
+            self.sig_ui_state.emit("acting", label)
+
+    def _on_tool_result(self, call, result) -> None:  # noqa: ANN001 - agent thread
+        if call.name not in HIDDEN_TOOLS:
+            self.sig_step_done.emit(bool(result.ok))
+
+    def _start_next_queued(self) -> None:
+        if not self._task_queue:
+            return
+        if self.worker.isRunning():  # the finished thread may still be winding down
+            QTimer.singleShot(200, self._start_next_queued)
+            return
+        text = self._task_queue.pop(0)
+        self._start_agent_request(text)
+
+    def _voice_record_worker(self, epoch: int, cancel_event: threading.Event | None = None) -> None:
         try:
             recording = record_wav(
                 max_seconds=self.settings.voice_max_seconds,
                 silence_seconds=self.settings.voice_silence_seconds,
+                cancel_event=cancel_event,
+                on_level=self.sig_mic_level.emit,
+                device=mic_device(self.settings.mic_device),
             )
             if epoch != self._stop_epoch:
                 return
@@ -1279,8 +757,14 @@ class ScoutOverlayWindow(QWidget):
                 return
 
             self.sig_ui_state.emit("thinking", "")
-            text = transcribe_recording(self.settings, self.provider, recording)
+            text = clean_transcript(transcribe_recording(self.settings, self.provider, recording))
             if epoch != self._stop_epoch:
+                return
+            if not text or is_stop(text):
+                # Noise or "never mind": nothing to do, go back to waiting.
+                self.sig_ui_state.emit("idle", "")
+                if self.wake_listener:
+                    self.wake_listener.resume()
                 return
             self.sig_agent_request.emit(text, epoch)
         except VoiceError as exc:
@@ -1301,8 +785,11 @@ class ScoutOverlayWindow(QWidget):
             # Keep the text in the box instead of silently dropping it while a
             # previous run is still working.
             return
+        if not self._command_history or self._command_history[-1] != query:
+            self._command_history.append(query)
+            self._command_history = self._command_history[-25:]
+        self._history_index = -1
         self.input_entry.clear()
-        self.set_view_mode("compact")
         self._start_agent_request(query)
 
     def _on_voice_request(self, text: str, epoch: int) -> None:
@@ -1320,6 +807,9 @@ class ScoutOverlayWindow(QWidget):
         self._stream_buffer = ""
         if self.wake_listener:
             self.wake_listener.pause()
+        self.panel.start_task(text)
+        if self.view_mode == "compact":
+            self.set_view_mode("expanded")
         self._set_state("thinking", "")
         self.worker.set_request(text, self.history)
         self.worker.start()
@@ -1328,11 +818,9 @@ class ScoutOverlayWindow(QWidget):
         """Render streamed model text in the HUD without stealing focus."""
         if not text:
             return
-        self._stream_buffer = (self._stream_buffer + text)[-1200:]
-        compact = " ".join(self._stream_buffer.split())
-        if compact:
-            self.hud_subtitle.setText(compact[-110:])
-            self.status_lbl.setText(f"{self.label} · responding…")
+        self._stream_buffer = (self._stream_buffer + text)[-4000:]
+        if not IGNORED.startswith(self._stream_buffer.strip()[: len(IGNORED)].lower()):
+            self.panel.set_answer(self._stream_buffer, final=False)
 
     # ------------------------------------------------------------------ Approvals & Emergency Stop
 
@@ -1345,10 +833,12 @@ class ScoutOverlayWindow(QWidget):
             self.show()
             self.raise_()
             force_foreground_window(int(self.winId()))
+            self._approval_open = True
             decision = self._ask_for_approval(request)
         except Exception:
             decision = ApprovalDecision.DENY
         finally:
+            self._approval_open = False
             self.approver.resolve(decision)
 
     def _ask_for_approval(self, request: ApprovalRequest) -> ApprovalDecision:
@@ -1402,16 +892,27 @@ class ScoutOverlayWindow(QWidget):
         return ApprovalDecision.DENY
 
     def emergency_stop(self) -> None:
-        """Cancel the active run, dismiss approvals and discard pending voice."""
+        """Cancel the active run, stop voiceover, dismiss approvals and discard pending voice."""
         self._stop_epoch += 1
-        self._speech_epoch += 1
+        record_cancel = getattr(self, "_record_cancel", None)
+        if record_cancel is not None:
+            record_cancel.set()
+        stop_speech_fn = getattr(self, "_stop_active_speech", None)
+        if stop_speech_fn is not None:
+            stop_speech_fn()
+        else:
+            self._speech_epoch += 1
+            with contextlib.suppress(Exception):
+                stop_speaking()
         EMERGENCY_STOP.stop_all()
         self.approver.cancel_pending()
+        if hasattr(self, "_task_queue"):
+            self._task_queue.clear()
         running = self.worker.isRunning()
         self._set_state("cancelled", "")
         if running:
             self.status_lbl.setText("Stopping…")
-            self.hud_subtitle.setText("Stopping…")
+            self.panel.state_lbl.setText("Stopping…")
         else:
             self._settle_timer.start(1800)
             if self.wake_listener:
@@ -1423,12 +924,7 @@ class ScoutOverlayWindow(QWidget):
         self._settle_timer.start(2200)
         if self.wake_listener:
             self.wake_listener.resume()
-        self.summary_win.show_summary(
-            "Scout · stopped",
-            message or "The task was stopped before it finished.",
-            error=False,
-            anchor_rect=self.geometry(),
-        )
+        self.panel.set_answer(message or "Stopped before the task finished.")
 
     def _on_worker_finished(
         self, title: str, text: str, duration_s: float, tools: list[str]
@@ -1437,14 +933,21 @@ class ScoutOverlayWindow(QWidget):
         if self.wake_listener:
             self.wake_listener.resume()
 
+        if is_ignored(text):
+            # Overheard, not a request. The listening window is not extended, so a
+            # video playing nearby cannot keep the conversation open.
+            self.panel.clear_task()
+            self._set_state("idle", "")
+            self._start_next_queued()
+            return
+
         # Update history
         self.history.append(UserTurn(text=self.worker.request_text))
         self.history.append(AssistantTurn(text=text))
         self.history = self.history[-40:]
 
-        # Pop up properly shaped executive summary card!
-        anchor = self.geometry()
-        self.summary_win.show_summary(title, text, error=False, anchor_rect=anchor)
+        self.panel.set_answer(text or "Done.")
+        self._conv_timer.start(CONVERSATION_IDLE_MS)  # time for a follow-up, then fold away
 
         if self.settings.speak_replies and text.strip():
             # Keep the character in its speaking animation until playback ends.
@@ -1460,6 +963,7 @@ class ScoutOverlayWindow(QWidget):
         else:
             self._set_state("success", "")
             self._settle_timer.start(2200)
+        self._start_next_queued()
 
     def _speak_worker(self, text: str, epoch: int) -> None:
         """Synthesize off the GUI thread, then hand control back by signal."""
@@ -1471,6 +975,7 @@ class ScoutOverlayWindow(QWidget):
             self.sig_speech_done.emit(epoch)
 
     def _on_speech_done(self, epoch: int) -> None:
+        self._speech_quiet_at = time.monotonic() + ECHO_GUARD_SECONDS
         if epoch != self._speech_epoch:
             return
         self._set_state("success", "")
@@ -1494,46 +999,47 @@ class ScoutOverlayWindow(QWidget):
             ).start()
 
     def _on_worker_error(self, title: str, message: str) -> None:
+        message = plain_error(message)
         self._stream_buffer = ""
         self._set_state("error", message)
         self._settle_timer.start(2800)
         if self.wake_listener:
             self.wake_listener.resume()
-        anchor = self.geometry()
-        self.summary_win.show_summary(title, message, error=True, anchor_rect=anchor)
+        self.panel.set_answer(f"{title}: {message}"[:600], error=True)
+        self._start_next_queued()
 
     def _set_state(self, state: str, detail: str = "") -> None:
+        conversation = getattr(self, "_conversation", False)
+        if state == "idle" and conversation:
+            state = "listening"  # the mic is still open for the next request
         self.state = state
         self.active_tool = detail
 
         # Update status labels
-        msg = f"{self.label} · Ready"
-        if state == "listening":
-            msg = "Listening…"
-        elif state == "thinking":
-            msg = "Thinking…"
-        elif state == "acting":
-            msg = f"Running {detail}…" if detail else "Working…"
-        elif state == "speaking":
-            msg = "Speaking…"
-        elif state == "success":
-            msg = "Done"
-        elif state == "error":
-            msg = "Error occurred"
-        elif state == "cancelled":
-            msg = "Stopped"
-
-        self.status_lbl.setText(msg)
-        self.hud_subtitle.setText(msg)
-        self.wave_widget.set_state(state)
-        self._update_card_style()
+        title, hint = {
+            "listening": ("Listening", "Say a task, or “goodbye”" if conversation else "Go ahead"),
+            "thinking": ("Thinking", ""),
+            "acting": (detail or "Working", ""),
+            "speaking": ("Speaking", ""),
+            "success": ("Done", ""),
+            "error": ("That did not work", ""),
+            "cancelled": ("Stopped", ""),
+        }.get(state, (f"{self.label} is ready", "Say “Hey Scout” or press Ctrl+Alt+S"))
+        queued = len(getattr(self, "_task_queue", []))
+        if queued and state in ("thinking", "acting", "speaking"):
+            hint = f"{queued} more waiting"
+        elif conversation and not hint:
+            hint = "Still listening. Say the next task any time"
+        if state == "acting" and len(title) > 34:
+            title = title[:33] + "…"
+        self.pill.set_state(state, title)
+        self.panel.set_state(state, title, hint)
         if self.companion is not None:
             self.companion.set_state(state, detail)
 
     def _on_anim_frame(self) -> None:
-        self.wave_widget.advance()
-        if self.view_mode == "expanded":
-            self.orb_widget.advance()
+        if self.isVisible():
+            (self.pill if self.view_mode == "compact" else self.panel).dial.advance()
 
     # ------------------------------------------------------------------ Window Positioning & Mouse Dragging
 
@@ -1541,18 +1047,20 @@ class ScoutOverlayWindow(QWidget):
         return self.settings.data_dir / "overlay_position_qt.json"
 
     def _place_window(self) -> None:
-        screen = QApplication.primaryScreen().geometry()
-        x = max(20, screen.width() - self.width() - 40)
-        y = max(20, screen.height() - self.height() - 100)
+        screen = QApplication.primaryScreen().availableGeometry()
+        x = max(screen.x() + 20, screen.x() + screen.width() - self.width() - 40)
+        y = max(screen.y() + 20, screen.y() + screen.height() - self.height() - 100)
         try:
             saved = json.loads(self._position_file().read_text(encoding="utf-8"))
             sx, sy = int(saved["x"]), int(saved["y"])
-            if 0 <= sx <= screen.width - self.width() and 0 <= sy <= screen.height - self.height():
+            max_x = screen.x() + screen.width() - self.width()
+            max_y = screen.y() + screen.height() - self.height()
+            if screen.x() <= sx <= max_x and screen.y() <= sy <= max_y:
                 x, y = sx, sy
         except Exception:
             pass
-        self.move(x, y)
         self.set_view_mode("compact")
+        self.move(x, y)
         self.show()
         if self.companion is not None:
             self.companion.show()
@@ -1568,70 +1076,53 @@ class ScoutOverlayWindow(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._dragged = False
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if event.buttons() == Qt.MouseButton.LeftButton and not self._drag_pos.isNull():
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-            event.accept()
+        if event.buttons() != Qt.MouseButton.LeftButton or self._drag_pos.isNull():
+            return
+        target = event.globalPosition().toPoint() - self._drag_pos
+        if self._dragged or (target - self.pos()).manhattanLength() > 6:
+            self._dragged = True
+            self.move(target)
+        event.accept()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._save_position()
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._dragged:
+            self._save_position()
+        elif self.view_mode == "compact":
+            self.set_view_mode("expanded")
         self._drag_pos = QPoint()
 
-    def mouseDoubleClickEvent(self, _event) -> None:  # noqa: N802
-        self._toggle_expand()
+    def _build_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {INK}; color: {TEXT}; border: 1px solid {LINE}; padding: 6px;"
+            f" font-family: {FONT}; font-size: 13px; }}"
+            f"QMenu::item {{ padding: 7px 22px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {RAISED}; }}"
+            f"QMenu::separator {{ height: 1px; background: {LINE}; margin: 5px 8px; }}"
+        )
+        menu.addAction("Talk to Scout", self.wake_and_listen)
+        menu.addAction("Type a request", self._open_type_drawer)
+        menu.addAction("Stop the current task", self.emergency_stop)
+        menu.addSeparator()
+        speak = menu.addAction("Read answers aloud", self.toggle_speak_replies)
+        speak.setCheckable(True)
+        speak.setChecked(bool(self.settings.speak_replies))
+        menu.addAction("Show or hide the character", self._toggle_companion)
+        menu.addAction("Hide Scout (keeps listening)", self.dismiss)
+        menu.addSeparator()
+        menu.addAction("Quit Scout", self.close)
+        # A menu built once must still show the current setting.
+        menu.aboutToShow.connect(lambda: speak.setChecked(bool(self.settings.speak_replies)))
+        return menu
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: #ffffff;
-                color: #0f172a;
-                border: 1px solid #e2e8f0;
-                border-radius: 8px;
-                padding: 4px;
-                font-family: 'Segoe UI';
-                font-size: 11px;
-            }
-            QMenu::item:selected {
-                background-color: #ede9fe;
-                color: #6d28d9;
-                border-radius: 4px;
-            }
-        """)
-
-        act_talk = menu.addAction("🎙️ Talk to Scout")
-        act_talk.triggered.connect(self.start_voice)
-
-        act_stop = menu.addAction("■ Stop Scout")
-        act_stop.triggered.connect(self.emergency_stop)
-
-        act_type = menu.addAction("💬 Type a Prompt...")
-        act_type.triggered.connect(lambda: self.set_view_mode("drawer"))
-
-        act_orbit = menu.addAction("🪐 Capabilities Orbit (Ref 1)")
-        act_orbit.triggered.connect(lambda: self.set_view_mode("orbit"))
-
-        act_hud = menu.addAction("✨ Toggle HUD View")
-        act_hud.triggered.connect(self._toggle_expand)
-
-        act_companion = menu.addAction("🐈 Show/Hide Scout")
-        act_companion.triggered.connect(self._toggle_companion)
-
-        menu.addSeparator()
-        access = "Enabled" if self.settings.full_access else "Off · approvals required"
-        act_access = menu.addAction(f"⚡ Full Access: {access}")
-        act_access.setEnabled(False)
-
-        act_key = menu.addAction("🔑 Hotkey: Ctrl+Alt+S")
-        act_key.setEnabled(False)
-
-        menu.addSeparator()
-        act_quit = menu.addAction("✕ Quit Scout")
-        act_quit.triggered.connect(self.close)
-
-        menu.exec(event.globalPos())
+        self._build_menu().exec(event.globalPos())
 
     # ------------------------------------------------------------------ System Tray
 
@@ -1640,43 +1131,9 @@ class ScoutOverlayWindow(QWidget):
             return
         icon = QIcon(str(ICO_PATH)) if ICO_PATH.exists() else self.windowIcon()
         self.tray = QSystemTrayIcon(icon, self)
-        self.tray.setToolTip("Scout Assistant")
-
-        tray_menu = QMenu()
-        tray_menu.setStyleSheet("""
-            QMenu {
-                background-color: #ffffff;
-                color: #0f172a;
-                border: 1px solid #e2e8f0;
-                border-radius: 8px;
-                padding: 4px;
-                font-family: 'Segoe UI';
-                font-size: 11px;
-            }
-            QMenu::item:selected {
-                background-color: #ede9fe;
-                color: #6d28d9;
-                border-radius: 4px;
-            }
-        """)
-
-        t_talk = tray_menu.addAction("🎙️ Talk to Scout")
-        t_talk.triggered.connect(self.start_voice)
-
-        t_stop = tray_menu.addAction("■ Stop Scout")
-        t_stop.triggered.connect(self.emergency_stop)
-
-        t_hud = tray_menu.addAction("✨ Show/Hide Assistant")
-        t_hud.triggered.connect(self.wake_and_listen)
-
-        t_companion = tray_menu.addAction("🐈 Show/Hide Scout")
-        t_companion.triggered.connect(self._toggle_companion)
-
-        tray_menu.addSeparator()
-        t_quit = tray_menu.addAction("✕ Quit Scout")
-        t_quit.triggered.connect(self.close)
-
-        self.tray.setContextMenu(tray_menu)
+        self.tray.setToolTip("Scout")
+        self._tray_menu = self._build_menu()
+        self.tray.setContextMenu(self._tray_menu)
         self.tray.activated.connect(
             lambda r: (
                 self.wake_and_listen() if r == QSystemTrayIcon.ActivationReason.Trigger else None
@@ -1693,6 +1150,15 @@ class ScoutOverlayWindow(QWidget):
             app.quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        app = QApplication.instance()
+        if event is not None and event.spontaneous() and app and not app.isSavingSession():
+            event.ignore()  # Alt+F4 hides Scout; the wake phrase must keep working
+            self.dismiss()
+            return
+        self._wake_status_timer.stop()
+        if self._record_cancel is not None:
+            self._record_cancel.set()
+        self._stop_active_speech()
         EMERGENCY_STOP.stop_all()
         with contextlib.suppress(Exception):
             self.approver.cancel_pending()
@@ -1711,8 +1177,6 @@ class ScoutOverlayWindow(QWidget):
                 monitor.stop()
         if hasattr(self, "tray") and self.tray:
             self.tray.hide()
-        if hasattr(self, "summary_win"):
-            self.summary_win.close()
         if self.companion is not None:
             self.companion.close()
         self._save_position()
@@ -1723,6 +1187,34 @@ class ScoutOverlayWindow(QWidget):
 # ----------------------------------------------------------------------
 # 5. Entry Point Function
 # ----------------------------------------------------------------------
+
+
+def _instance_name() -> str:
+    return f"scout-overlay-{getpass.getuser()}"
+
+
+def _summon_running_instance() -> bool:
+    """Ask the Scout that is already running to open; False when it does not answer."""
+    socket = QLocalSocket()
+    socket.connectToServer(_instance_name())
+    if not socket.waitForConnected(1500):
+        return False
+    socket.write(b"wake")
+    socket.waitForBytesWritten(1000)
+    socket.disconnectFromServer()
+    return True
+
+
+def plain_error(message: str) -> str:
+    """What to show instead of a provider's raw JSON; the log keeps the original."""
+    if "HTTP 429" in message:
+        return "Too many requests this minute on the free plan. Try again in a few seconds."
+    return message.split(' {"error"')[0]
+
+
+def _log_callback_error(kind, error, trace) -> None:
+    """Without a hook PyQt ends the process on any error in a callback, silently."""
+    logger.error("error in a UI callback", exc_info=(kind, error, trace))
 
 
 def run_overlay(
@@ -1745,6 +1237,17 @@ def run_overlay(
     if app is None:
         app = QApplication(sys.argv)
         owns_app = True
+        sys.excepthook = _log_callback_error
+
+    # Two copies would both hear "Hey Scout" and run every task twice.
+    lock = QLockFile(str(settings.data_dir / "overlay.lock"))
+    lock.setStaleLockTime(0)  # stale only when the owning process is gone
+    if not lock.tryLock(200):
+        logger.info("Scout is already running; opening it instead of starting a second copy")
+        _summon_running_instance()
+        return
+    app._scout_lock = lock  # type: ignore[attr-defined]
+    app.setQuitOnLastWindowClosed(False)  # hidden in the tray, Scout keeps listening
 
     if ICO_PATH.exists():
         app.setWindowIcon(QIcon(str(ICO_PATH)))
@@ -1760,6 +1263,15 @@ def run_overlay(
     # Keep the Python wrapper alive for the application's lifetime, even when
     # run_overlay does not own the QApplication (tests, embedded callers).
     app._scout_window = window  # type: ignore[attr-defined]
+
+    server = QLocalServer(app)
+    QLocalServer.removeServer(_instance_name())
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    server.newConnection.connect(
+        lambda: (server.nextPendingConnection().deleteLater(), window.wake_and_listen())
+    )
+    if not server.listen(_instance_name()):
+        logger.warning("a second launch cannot reach this one: %s", server.errorString())
 
     autoclose = os.environ.get("SCOUT_OVERLAY_AUTOCLOSE_MS", "").strip()
     if autoclose.isdigit():

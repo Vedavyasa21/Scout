@@ -48,6 +48,7 @@ def _build(settings: Settings, name: str) -> ModelProvider:
             model=settings.groq_model,
             api_key=key,
             stt_model=settings.groq_stt_model,
+            stt_language=settings.stt_language,
             base_url=settings.groq_base_url,
             request_timeout=settings.request_timeout,
             max_retries=settings.max_retries,

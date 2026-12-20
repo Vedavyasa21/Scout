@@ -5,7 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from scout.tools import ToolContext
-from scout.tools.filesystem import list_directory, read_text_file, search_files
+from scout.tools.filesystem import (
+    list_directory,
+    read_text_file,
+    search_file_contents,
+    search_files,
+)
 
 
 def _ctx(settings) -> ToolContext:
@@ -105,3 +110,24 @@ def test_read_refuses_binary_content(workspace: Path, settings) -> None:
 def test_read_directory_is_rejected(workspace: Path, settings) -> None:
     result = read_text_file({"path": str(workspace)}, _ctx(settings))
     assert not result.ok
+
+
+def test_search_file_contents_finds_matching_lines(workspace: Path, settings) -> None:
+    (workspace / "alpha.py").write_text("def hello():\n    return 'target_token'\n")
+    (workspace / "notes.md").write_text("nothing here\n")
+    result = search_file_contents({"query": "target_token", "file_pattern": "*.py"}, _ctx(settings))
+    assert result.ok
+    assert len(result.data["matches"]) == 1
+    assert result.data["matches"][0]["line"] == 2
+    assert "target_token" in result.data["matches"][0]["snippet"]
+
+
+def test_search_files_prefers_shallower_matches_first(workspace: Path, settings) -> None:
+    deep = workspace / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    (deep / "report-deep.txt").write_text("x")
+    (workspace / "report-top.txt").write_text("x")
+
+    result = search_files({"query": "report", "max_results": 1}, _ctx(settings))
+    assert result.ok
+    assert [m["name"] for m in result.data["matches"]] == ["report-top.txt"]

@@ -76,11 +76,7 @@ def _now() -> str:
 
 
 def _tokens(text: str) -> set[str]:
-    return {
-        word
-        for word in re.findall(r"[a-z0-9_]{2,}", text.lower())
-        if word not in _STOPWORDS
-    }
+    return {word for word in re.findall(r"[a-z0-9_]{2,}", text.lower()) if word not in _STOPWORDS}
 
 
 class MemoryStore:
@@ -150,8 +146,7 @@ class MemoryStore:
         phrase = " ".join(query.lower().split())
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, text, kind, tags, created_at FROM memories "
-                "ORDER BY id DESC LIMIT 1000"
+                "SELECT id, text, kind, tags, created_at FROM memories ORDER BY id DESC LIMIT 1000"
             ).fetchall()
         scored: list[tuple[float, dict[str, Any]]] = []
         for rank, row in enumerate(rows):
@@ -204,8 +199,7 @@ class MemoryStore:
     def recent(self, *, limit: int = 5) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, text, kind, tags, created_at FROM memories "
-                "ORDER BY id DESC LIMIT ?",
+                "SELECT id, text, kind, tags, created_at FROM memories ORDER BY id DESC LIMIT ?",
                 (max(0, limit),),
             ).fetchall()
         return [dict(row) for row in rows]

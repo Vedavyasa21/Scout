@@ -1,4 +1,5 @@
 # Scout upgrade audit — Phase 0
+> **Historical.** This is the 2026-11-09 baseline. Wake word, browser agent and conversation mode have since shipped; the README is the current reference.
 
 Audited against the working tree on 2026-11-09. This report is the current-state
 versus target-state baseline for the upgrade. Phase 1 changes are described at

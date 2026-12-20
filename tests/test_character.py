@@ -26,6 +26,7 @@ STATES = [
     "error",
     "cancelled",
     "sleeping",
+    "happy",
 ]
 
 
@@ -103,3 +104,27 @@ def test_companion_forwards_state(qt_app) -> None:
     companion.set_state("working", "open_file")
 
     assert companion.character.state() == "working"
+
+
+def test_character_pet_and_hover_pills_are_interactive(qt_app) -> None:
+    character = ScoutCharacterWidget()
+    character.pet()
+    assert character.state() == "happy"
+    assert character._custom_bubble
+
+    for _ in range(70):
+        character.advance(1 / 30)
+    assert character.state() == "idle"
+
+    character.set_mic_level(1200.0)
+    assert character._mic_level > 0.0
+
+    character.set_voiceover_enabled(True)
+    pills = {pid: center for pid, center, _icon in character._quick_pills()}
+    assert set(pills) == {"talk", "type", "voiceover"}
+    assert character._pill_at(pills["type"]) == "type"
+    assert character._pill_at(pills["voiceover"]) == "voiceover"
+
+    character.set_state("working")
+    busy_pills = {pid for pid, _c, _i in character._quick_pills()}
+    assert "stop" in busy_pills

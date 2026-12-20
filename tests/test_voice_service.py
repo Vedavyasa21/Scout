@@ -169,3 +169,31 @@ def test_model_transcription_error_is_not_swallowed(monkeypatch, settings) -> No
     monkeypatch.setattr(service, "voice_provider_from_settings", lambda _settings: None)
     with pytest.raises(ProviderError, match="model unavailable"):
         service.transcribe_recording(settings, FailingModel(), RECORDING)
+
+
+def test_speech_falls_back_when_groq_is_rate_limited(settings) -> None:
+    from scout.providers.groq import NoSpeechError
+    from scout.providers.hybrid import HybridProvider
+
+    class Engine:
+        model, request_timeout = "m", 5.0
+
+        def __init__(self, name, result) -> None:
+            self.name, self.result, self.calls = name, result, 0
+
+        def transcribe_audio(self, _data, *, mime_type="audio/wav") -> str:
+            self.calls += 1
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    configured = settings.model_copy(update={"groq_api_key": "k"})
+    limited = Engine("groq", ProviderError("Groq returned HTTP 429."))
+    hybrid = HybridProvider(primary=limited, fallback=Engine("gemini", "open notepad"))
+    assert service.transcribe_recording(configured, hybrid, RECORDING) == "open notepad"
+    assert limited.calls == 1  # asking again would only use up more of the limit
+
+    silent = HybridProvider(primary=Engine("groq", NoSpeechError("x")), fallback=limited)
+    with pytest.raises(NoSpeechError):
+        service.transcribe_recording(configured, silent, RECORDING)
+    assert limited.calls == 1

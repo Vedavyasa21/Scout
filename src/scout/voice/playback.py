@@ -13,9 +13,35 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 PLAY_TIMEOUT_SECONDS = 120
+
+_PLAY_LOCK = threading.Lock()
+_ACTIVE_PLAYER: subprocess.Popen[bytes] | None = None
+_STOP_PLAYBACK = threading.Event()
+
+
+def stop_playback() -> None:
+    """Stop any currently playing voice API audio."""
+    _STOP_PLAYBACK.set()
+    if os.name == "nt":
+        with contextlib.suppress(Exception):
+            import winsound
+
+            winsound.PlaySound(None, 0)
+    with _PLAY_LOCK:
+        proc = _ACTIVE_PLAYER
+    if proc is not None and proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=0.4)
+        except Exception:
+            with contextlib.suppress(OSError):
+                proc.kill()
 
 
 def _play_windows(data: bytes) -> bool:
@@ -24,10 +50,11 @@ def _play_windows(data: bytes) -> bool:
     try:
         import winsound
 
+        _STOP_PLAYBACK.clear()
         winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
     except Exception:  # missing device, unsupported format, ...
         return False
-    return True
+    return not _STOP_PLAYBACK.is_set()
 
 
 def _players() -> list[tuple[str, list[str]]]:
@@ -40,20 +67,36 @@ def _players() -> list[tuple[str, list[str]]]:
 
 
 def _play_file(path: Path) -> bool:
+    global _ACTIVE_PLAYER
+    _STOP_PLAYBACK.clear()
     for command, arguments in _players():
         executable = shutil.which(command)
         if executable is None:
             continue
         try:
-            completed = subprocess.run(
+            proc = subprocess.Popen(
                 [executable, *arguments, str(path)],
-                capture_output=True,
-                timeout=PLAY_TIMEOUT_SECONDS,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             continue
-        if completed.returncode == 0:
-            return True
+        with _PLAY_LOCK:
+            _ACTIVE_PLAYER = proc
+        try:
+            deadline = time.monotonic() + PLAY_TIMEOUT_SECONDS
+            while proc.poll() is None:
+                if _STOP_PLAYBACK.is_set() or time.monotonic() >= deadline:
+                    with contextlib.suppress(OSError):
+                        proc.terminate()
+                    return False
+                time.sleep(0.04)
+            if proc.returncode == 0 and not _STOP_PLAYBACK.is_set():
+                return True
+        finally:
+            with _PLAY_LOCK:
+                if _ACTIVE_PLAYER is proc:
+                    _ACTIVE_PLAYER = None
     return False
 
 

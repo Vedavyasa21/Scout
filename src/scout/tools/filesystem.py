@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,8 +26,16 @@ SKIP_DIRS = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         ".pytest_cache",
+        ".cache",
+        "build",
+        "dist",
+        "target",
+        "coverage",
         "AppData",
         "Windows",
+        "Packages",
+        "Temp",
+        "tmp",
         "$Recycle.Bin",
         "System Volume Information",
     }
@@ -80,6 +90,7 @@ TEXT_SUFFIXES = frozenset(
 )
 
 MAX_READ_BYTES = 1_000_000
+MAX_SEARCH_FILE_BYTES = 512_000
 
 
 def _default_root(ctx: ToolContext) -> Path:
@@ -114,33 +125,70 @@ def search_files(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
     matches: list[dict[str, Any]] = []
     scanned = 0
-    root_depth = len(root.parts)
+    needle = query if case_sensitive else query.lower()
+    # Breadth-first scan finds Desktop/Documents/top-level matches immediately.
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
 
-    try:
-        for current, dirs, files in os.walk(root, followlinks=False):
-            current_path = Path(current)
-            depth = len(current_path.parts) - root_depth
-            if depth >= max_depth:
-                dirs[:] = []
-            else:
-                dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+    while queue:
+        current_path, depth = queue.popleft()
+        try:
+            with os.scandir(current_path) as it:
+                entries = list(it)
+        except OSError as exc:
+            if depth == 0:
+                if isinstance(exc, PermissionError):
+                    return ToolResult(ok=False, error=f"Permission denied while searching: {exc}")
+                return ToolResult(ok=False, error=f"Search failed: {exc}")
+            continue
 
-            scanned += len(files)
-            candidates = list(files)
-            if include_dirs:
-                candidates.extend(dirs)
-            for name in candidates:
-                if _matches(name, query, case_sensitive):
-                    full = current_path / name
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+
+            if is_dir:
+                if name in SKIP_DIRS or name.startswith("."):
+                    continue
+                if include_dirs and needle in (name if case_sensitive else name.lower()):
                     try:
-                        stat = full.stat()
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        stat = None
+                    matches.append(
+                        {
+                            "path": entry.path,
+                            "name": name,
+                            "type": "directory",
+                            "size_bytes": stat.st_size if stat else 0,
+                            "modified_utc": _iso(stat.st_mtime) if stat else "",
+                        }
+                    )
+                    if len(matches) >= max_results:
+                        return ToolResult(
+                            ok=True,
+                            data={
+                                "root": str(root),
+                                "matches": matches,
+                                "truncated": True,
+                                "scanned_files": scanned,
+                            },
+                        )
+                if depth < max_depth:
+                    queue.append((Path(entry.path), depth + 1))
+            else:
+                scanned += 1
+                if needle in (name if case_sensitive else name.lower()):
+                    try:
+                        stat = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     matches.append(
                         {
-                            "path": str(full),
+                            "path": entry.path,
                             "name": name,
-                            "type": "directory" if full.is_dir() else "file",
+                            "type": "file",
                             "size_bytes": stat.st_size,
                             "modified_utc": _iso(stat.st_mtime),
                         }
@@ -155,10 +203,6 @@ def search_files(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
                                 "scanned_files": scanned,
                             },
                         )
-    except PermissionError as exc:
-        return ToolResult(ok=False, error=f"Permission denied while searching: {exc}")
-    except OSError as exc:
-        return ToolResult(ok=False, error=f"Search failed: {exc}")
 
     return ToolResult(
         ok=True,
@@ -167,6 +211,102 @@ def search_files(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             "matches": matches,
             "truncated": False,
             "scanned_files": scanned,
+        },
+    )
+
+
+def search_file_contents(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """Fast text search inside workspace text/code files."""
+    query = str(args["query"])
+    case_sensitive = bool(args.get("case_sensitive", False))
+    max_results = int(args.get("max_results", 30))
+    max_depth = int(args.get("max_depth", 6))
+    file_pattern = str(args.get("file_pattern") or "").strip()
+
+    try:
+        root = ensure_existing_directory(
+            args.get("root") or _default_root(ctx), list(ctx.workspaces)
+        )
+    except (PathAccessError, FileNotFoundError, NotADirectoryError) as exc:
+        return ToolResult(ok=False, error=str(exc))
+
+    needle = query if case_sensitive else query.lower()
+    matches: list[dict[str, Any]] = []
+    files_scanned = 0
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
+
+    while queue:
+        current_path, depth = queue.popleft()
+        try:
+            with os.scandir(current_path) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        for entry in entries:
+            name = entry.name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if name in SKIP_DIRS or name.startswith("."):
+                    continue
+                if depth < max_depth:
+                    queue.append((Path(entry.path), depth + 1))
+                continue
+
+            if file_pattern and not fnmatch.fnmatch(name.lower(), file_pattern.lower()):
+                continue
+            suffix = Path(name).suffix.lower()
+            if suffix not in TEXT_SUFFIXES:
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_size > MAX_SEARCH_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+
+            files_scanned += 1
+            try:
+                raw = Path(entry.path).read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            haystack = text if case_sensitive else text.lower()
+            if needle not in haystack:
+                continue
+
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                check = line if case_sensitive else line.lower()
+                if needle in check:
+                    matches.append(
+                        {
+                            "path": entry.path,
+                            "line": lineno,
+                            "snippet": line.strip()[:220],
+                        }
+                    )
+                    if len(matches) >= max_results:
+                        return ToolResult(
+                            ok=True,
+                            data={
+                                "root": str(root),
+                                "matches": matches,
+                                "truncated": True,
+                                "files_scanned": files_scanned,
+                            },
+                        )
+
+    return ToolResult(
+        ok=True,
+        data={
+            "root": str(root),
+            "matches": matches,
+            "truncated": False,
+            "files_scanned": files_scanned,
         },
     )
 
@@ -305,6 +445,48 @@ def register(registry: ToolRegistry) -> None:
             },
             permission=PermissionLevel.READ,
             handler=search_files,
+            tags=("filesystem",),
+        )
+    )
+    registry.register(
+        Tool(
+            name="search_file_contents",
+            description=(
+                "Search inside text and source files for a keyword or phrase inside an "
+                "approved workspace. Faster than reading files one by one."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "root": {
+                        "type": "string",
+                        "description": "Directory to search in. Defaults to the first workspace.",
+                    },
+                    "file_pattern": {
+                        "type": "string",
+                        "maxLength": 60,
+                        "description": "Optional filename glob such as '*.py' or '*.md'.",
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum matching lines to return (default 30).",
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12,
+                        "description": "Maximum directory depth (default 6).",
+                    },
+                    "case_sensitive": {"type": "boolean"},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+            permission=PermissionLevel.READ,
+            handler=search_file_contents,
             tags=("filesystem",),
         )
     )

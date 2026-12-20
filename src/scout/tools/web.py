@@ -201,9 +201,36 @@ def _normalise_text(html: str, max_chars: int) -> tuple[str, str, bool]:
     return title, content, False
 
 
+def _groq_search(query: str, ctx: ToolContext) -> ToolResult | None:
+    """Search through Groq's hosted tool; None means: try the keyless engine instead."""
+    from scout.providers import ProviderError
+    from scout.providers.groq import GroqProvider
+
+    settings = ctx.settings
+    try:
+        EgressPolicy(settings.egress_allowlist).check(settings.groq_base_url)
+        answer, sources = GroqProvider(
+            model=settings.groq_model,
+            api_key=settings.groq_key,
+            base_url=settings.groq_base_url,
+            request_timeout=min(settings.request_timeout, 30.0),
+            max_retries=1,
+        ).search_web(query)
+    except (EgressDeniedError, ProviderError):
+        return None
+    return ToolResult(
+        ok=True,
+        data={"query": query, "answer": answer, "sources": sources, "source": "Groq web search"},
+    )
+
+
 def web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     query = str(args["query"]).strip()
     max_results = int(args.get("max_results", 5))
+    if ctx.settings.groq_key:
+        found = _groq_search(query, ctx)
+        if found is not None:
+            return found
     url = SEARCH_URL.format(query=quote_plus(query))
     try:
         EgressPolicy(ctx.settings.egress_allowlist).check(url)
@@ -302,8 +329,8 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="web_search",
             description=(
-                "Search the web and return titles, URLs and snippets (DuckDuckGo, no "
-                "API key). Use fetch_page to read a result in full."
+                "Look something up on the web and get the facts back (weather, news, prices, "
+                "scores, people). Use this to answer a question yourself."
             ),
             parameters={
                 "type": "object",

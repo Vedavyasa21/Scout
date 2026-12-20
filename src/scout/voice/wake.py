@@ -20,8 +20,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from scout.config import DEFAULT_WAKE_WORDS
 from scout.providers import ModelProvider
 from scout.voice import BLOCK_SECONDS, CHANNELS, SAMPLERATE, SPEECH_RMS, encode_wav, rms
+from scout.voice.sapi_wake import SapiWakeDetector
+from scout.voice.vosk_wake import VoskWakeDetector
 
 logger = logging.getLogger("scout.voice.wake")
 
@@ -190,19 +193,7 @@ class GlobalHotkeyListener:
 class WakeWordListener:
     """Continuous microphone monitor that detects wake words and triggers activation."""
 
-    DEFAULT_WAKE_WORDS = (
-        "scout",
-        "hey scout",
-        "ok scout",
-        "okay scout",
-        "hi scout",
-        "hello scout",
-        "yo scout",
-        "wake up scout",
-        "scout assistant",
-        "hey scott",  # Common phonetic misrecognition of Scout
-        "scott",
-    )
+    DEFAULT_WAKE_WORDS = DEFAULT_WAKE_WORDS  # one list, from scout.config
 
     def __init__(
         self,
@@ -213,7 +204,12 @@ class WakeWordListener:
         custom_detector: Callable[[bytes], bool] | None = None,
         threshold: float = SPEECH_RMS,
         local_only: bool = True,
+        min_confidence: float = 0.75,
+        is_busy: Callable[[], bool] | None = None,
+        device: int | str | None = None,
+        silence_seconds: float = 0.9,
     ) -> None:
+        self.is_busy = is_busy
         self.on_wake = on_wake
         self.provider = provider
         self.local_only = local_only
@@ -228,8 +224,55 @@ class WakeWordListener:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._is_listening = False
+        # Offline engines. Vosk (own mic stream, custom phrases) is preferred; the
+        # Windows speech engine is the fallback when Vosk or its model is missing.
+        self._sapi = None
+        if local_only:
+            vosk = VoskWakeDetector(
+                self._on_sapi_wake,
+                self.wake_words,
+                min_confidence=min(min_confidence, 0.7),
+                device=device,
+                silence_seconds=silence_seconds,
+            )
+            if vosk.available():
+                self._sapi = vosk
+            elif SapiWakeDetector.available():
+                self._sapi = SapiWakeDetector(
+                    self._on_sapi_wake, self.wake_words, min_confidence=min_confidence
+                )
+
+    def _on_sapi_wake(self, _phrase: str) -> None:
+        # Ignore wake phrases while Scout is speaking: its own voice saying "Scout"
+        # must not interrupt it. The hotkey still barges in.
+        if self._is_listening and not (self.is_busy and self.is_busy()):
+            self._trigger_wake()
+
+    @property
+    def continuous(self) -> bool:
+        """True when one always-open mic stream can carry a whole conversation."""
+        return isinstance(self._sapi, VoskWakeDetector)
+
+    def start_conversation(
+        self, on_utterance: Callable[[bytes], None], on_level: Callable[[float], None]
+    ) -> None:
+        """Send every utterance to on_utterance until end_conversation()."""
+        if isinstance(self._sapi, VoskWakeDetector):
+            self._sapi.on_utterance = on_utterance
+            self._sapi.on_level = on_level
+            self._sapi.conversation.set()
+
+    def end_conversation(self) -> None:
+        if isinstance(self._sapi, VoskWakeDetector):
+            self._sapi.conversation.clear()
+        self.resume()
 
     def start(self) -> None:
+        if self._sapi is not None:
+            self._is_listening = True
+            self._sapi.start()
+            if self.custom_detector is None:
+                return
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -239,10 +282,35 @@ class WakeWordListener:
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop every engine this listener owns and release the microphone."""
         self._stop_event.set()
+        self._is_listening = False
+        if self._sapi is not None:
+            self._sapi.stop()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
+
+    @property
+    def status(self) -> str:
+        """Which engine listens for the wake phrase, or why none does."""
+        if isinstance(self._sapi, VoskWakeDetector):
+            if self._sapi.error:
+                return f"Wake word failed: {self._sapi.error}"
+            return "Wake word: Vosk (offline)"
+        if self._sapi is not None:
+            return "Wake word: Windows speech (run `scout wake-setup` for the better engine)"
+        if self.custom_detector is not None or not self.local_only:
+            return "Wake word: custom/cloud detector"
+        return "Wake word unavailable: run `scout wake-setup` (hotkey Ctrl+Alt+S still works)"
+
+    @property
+    def available(self) -> bool:
+        return not self.status.startswith(("Wake word unavailable", "Wake word failed"))
 
     def pause(self) -> None:
-        self._is_listening = False
+        # The always-open engine keeps listening, so "Hey Scout" works during a task.
+        if not self.continuous:
+            self._is_listening = False
 
     def resume(self) -> None:
         self._is_listening = True
@@ -360,10 +428,20 @@ class WakeWordListener:
         return False
 
     def _trigger_wake(self) -> None:
-        """Trigger the wake callback and briefly pause detection to avoid echo."""
+        """Run the wake callback, then hold detection until the overlay resumes it.
+
+        The offline engines stay silent for the whole recording and reply, so the
+        user's own command ("open scout settings") cannot re-trigger the wake word.
+        A watchdog resumes anyway, in case a code path forgets to.
+        """
+        if self.continuous:
+            self.on_wake()
+            return
         self._is_listening = False
         try:
             self.on_wake()
         finally:
-            # Resume after brief pause
-            threading.Timer(2.0, self.resume).start()
+            delay = 90.0 if self._sapi is not None else 2.0
+            timer = threading.Timer(delay, self.resume)
+            timer.daemon = True
+            timer.start()

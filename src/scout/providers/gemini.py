@@ -72,7 +72,10 @@ def _to_gemini_contents(turns: Sequence[Turn]) -> list[Any]:
                     types.Part(
                         function_call=types.FunctionCall(
                             name=call.name, args=call.arguments, id=call.call_id or None
-                        )
+                        ),
+                        # Calls made by another provider (e.g. Groq before a failover)
+                        # have no signature; Google documents this value for them.
+                        thought_signature=b"skip_thought_signature_validator",
                     )
                 )
             contents.append(types.Content(role="model", parts=parts))
@@ -316,9 +319,7 @@ class GeminiProvider(ModelProvider):
         if self._async_client is None or self._async_loop is not loop:
             self._async_client = self._genai.Client(
                 api_key=self._api_key,
-                http_options=self._types.HttpOptions(
-                    timeout=int(self.request_timeout * 1000)
-                ),
+                http_options=self._types.HttpOptions(timeout=int(self.request_timeout * 1000)),
             )
             self._async_loop = loop
         return self._async_client.aio.models

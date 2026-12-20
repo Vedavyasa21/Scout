@@ -22,9 +22,7 @@ def multipart_body(
     for name, value in fields.items():
         chunks.append(
             (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                f"{value}\r\n"
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
             ).encode()
         )
     chunks.append(

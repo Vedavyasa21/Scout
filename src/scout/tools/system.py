@@ -57,7 +57,6 @@ def get_resource_usage(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
             "load_average": list(psutil.getloadavg()) if hasattr(psutil, "getloadavg") else None,
         }
         memory = psutil.virtual_memory()
-        swap = psutil.swap_memory()
 
         disks: list[dict[str, Any]] = []
         targets = [disk_path] if disk_path else []
@@ -91,11 +90,6 @@ def get_resource_usage(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
                 "total_gib": _bytes_to_gib(memory.total),
                 "available_gib": _bytes_to_gib(memory.available),
                 "percent_used": memory.percent,
-            },
-            "swap": {
-                "total_gib": _bytes_to_gib(swap.total),
-                "used_gib": _bytes_to_gib(swap.used),
-                "percent_used": swap.percent,
             },
             "disks": disks,
             "network": {
@@ -166,7 +160,7 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="get_resource_usage",
             description=(
-                "Get current CPU, memory, swap, disk, network and battery usage. "
+                "Get current CPU, memory, disk, network and battery usage. "
                 "Use this to check system performance or health."
             ),
             parameters={

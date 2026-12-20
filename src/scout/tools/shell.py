@@ -152,9 +152,7 @@ def run_command(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             error="No workspaces are configured, so there is no working directory.",
         )
     try:
-        cwd = ensure_existing_directory(
-            args.get("cwd") or ctx.workspaces[0], list(ctx.workspaces)
-        )
+        cwd = ensure_existing_directory(args.get("cwd") or ctx.workspaces[0], list(ctx.workspaces))
     except (PathAccessError, FileNotFoundError, NotADirectoryError) as exc:
         return ToolResult(ok=False, error=str(exc))
 

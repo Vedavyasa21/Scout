@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
+import re
+import threading
 import time
 import wave
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from scout.providers import ModelProvider, ProviderError
@@ -24,6 +28,76 @@ class VoiceError(Exception):
 class Recording:
     wav: bytes
     duration: float
+
+
+# Adapted from Freefall (MIT, github.com/walidboulanouar/freefall): audio/utterance.py.
+# Non-speech tags speech-to-text writes for noise: [BLANK_AUDIO], (coughing), *laughs*, ♪.
+_NOISE_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+_STOP_WORDS = {
+    "stop", "stop it", "stop now", "stop that", "stop stop", "cancel", "cancel that",
+    "cancel it", "abort", "never mind", "nevermind", "forget it", "nothing",
+}  # fmt: skip
+_GOODBYE_WORDS = {
+    "goodbye", "good bye", "bye", "bye bye", "stop listening", "go to sleep", "sleep",
+    "that's all", "that is all", "thats all", "we're done", "dismiss", "close",
+}  # fmt: skip
+# What Whisper writes for silence or room noise; never a real request.
+_HALLUCINATIONS = {
+    "thank you",
+    "thank you very much",
+    "thank you so much",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+    "bye",
+}
+_POLITE = re.compile(r"^(?:(?:hey|ok|okay|please|scout)\s+)+|(?:\s+(?:please|scout))+$")
+
+
+def clean_transcript(text: str) -> str:
+    """The spoken words only; "" when the transcript holds nothing but noise tags."""
+    words = " ".join(_NOISE_TAGS.sub(" ", text or "").split())
+    return words if any(ch.isalnum() for ch in words) else ""
+
+
+def _bare(text: str) -> str:
+    s = re.sub(r"[^\w' ]", " ", clean_transcript(text).lower())
+    return _POLITE.sub("", " ".join(s.split())).strip()
+
+
+# How speech-to-text spells the wake phrase.
+_WAKE_HEAD = re.compile(
+    r"^\W*(?:(?:hey|hi|ok|okay|a)\W+)?(?:scouts?|scott|scoot|scot|malvi|mulvey)\b\W*"
+    r"|^.*\bhey\W+(?:scouts?|scott|scoot|scot|malvi|mulvey|claude)\b\W*",
+    re.IGNORECASE,
+)
+
+
+def strip_wake(text: str) -> str:
+    """The request without its wake phrase: "Hey Scout, open Notepad." -> "open Notepad."."""
+    return _WAKE_HEAD.sub("", text, count=1).strip()
+
+
+def is_stop(text: str) -> bool:
+    """True when the whole utterance is a stop word, so "stop the timer" stays a task."""
+    return _bare(text) in _STOP_WORDS
+
+
+def is_goodbye(text: str) -> bool:
+    """True when the user ends a conversation ("goodbye", "that's all", "go to sleep")."""
+    return _bare(text) in _GOODBYE_WORDS
+
+
+def is_hallucination(text: str) -> bool:
+    """True for what Whisper writes when it hears only noise or a cut-off word."""
+    cut_off = text.rstrip().endswith(("...", "…")) and len(text.split()) <= 2  # "To..."
+    return cut_off or _bare(text) in _HALLUCINATIONS
+
+
+def mic_device(value: str) -> int | str | None:
+    """SCOUT_MIC_DEVICE as sounddevice takes it: an index, part of a name, or default."""
+    value = value.strip()
+    return int(value) if value.isdigit() else (value or None)
 
 
 def encode_wav(pcm: bytes, samplerate: int = SAMPLERATE, channels: int = CHANNELS) -> bytes:
@@ -55,11 +129,16 @@ def record_wav(
     threshold: float = SPEECH_RMS,
     samplerate: int = SAMPLERATE,
     device: int | str | None = None,
+    cancel_event: threading.Event | None = None,
+    on_level: Callable[[float], None] | None = None,
+    adaptive: bool = True,
 ) -> Recording | None:
-    """Record until the speaker pauses. Returns None when nobody speaks.
+    """Record until the speaker pauses. Returns None when nobody speaks or cancelled.
 
-    Stops after `max_seconds`, or once `silence_seconds` of quiet follows
-    speech. A short pre-roll keeps the first syllable from being clipped.
+    Stops after `max_seconds`, once `silence_seconds` of quiet follows speech,
+    or immediately when `cancel_event` is set. Adaptive noise tracking adjusts
+    the trigger threshold to the room's ambient level so both quiet mics and
+    noisier environments work smoothly.
     """
     try:
         import sounddevice as sd
@@ -72,6 +151,7 @@ def record_wav(
     speech_started = False
     silence_for = 0.0
     waited = 0.0
+    noise_floor = threshold * 0.35
     started_at = time.perf_counter()
 
     try:
@@ -83,15 +163,26 @@ def record_wav(
             device=device,
         ) as stream:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 data, _overflowed = stream.read(block)
                 chunk = bytes(data)
                 elapsed = time.perf_counter() - started_at
                 level = rms(chunk)
-                loud = level >= threshold
+                if on_level is not None:
+                    with contextlib.suppress(Exception):
+                        on_level(level)
 
                 if not speech_started:
+                    if adaptive:
+                        noise_floor = 0.92 * noise_floor + 0.08 * min(level, threshold * 2.0)
+                        trigger = max(180.0, min(threshold, noise_floor * 2.2))
+                    else:
+                        trigger = threshold
+                    loud = level >= trigger
+
                     pre_roll.append(chunk)
-                    pre_roll = pre_roll[-8:]
+                    pre_roll = pre_roll[-10:]
                     waited += BLOCK_SECONDS
                     if loud:
                         speech_started = True
@@ -101,6 +192,10 @@ def record_wav(
                         return None
                     continue
 
+                trigger = (
+                    max(140.0, min(threshold * 0.9, noise_floor * 1.8)) if adaptive else threshold
+                )
+                loud = level >= trigger
                 captured.append(chunk)
                 silence_for = 0.0 if loud else silence_for + BLOCK_SECONDS
                 if silence_for >= silence_seconds or elapsed >= max_seconds:
@@ -110,6 +205,8 @@ def record_wav(
     except Exception as exc:
         raise VoiceError(f"Microphone capture failed: {exc}") from exc
 
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     if not captured:
         return None
     pcm = b"".join(captured)
@@ -161,6 +258,7 @@ __all__ = [
     "register_custom_enable_hook",
     "register_custom_wake_detector",
     "rms",
+    "strip_wake",
     "transcribe_wav",
     "trigger_custom_enable_hook",
 ]

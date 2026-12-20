@@ -12,15 +12,17 @@ PyQt worker thread, tests); `Agent.run_async()` is the primary implementation.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
 
+from scout.agent.fastpath import try_fast_path
 from scout.agent.models import AgentHooks, AgentResult, StepRecord
 from scout.agent.plan import PlanTracker
-from scout.agent.prompt import build_system_prompt
+from scout.agent.prompt import build_system_prompt, is_ignored
 from scout.config import Settings
 from scout.control import EMERGENCY_STOP
 from scout.events import EventBus, EventType
@@ -37,14 +39,18 @@ from scout.providers import (
     UserTurn,
 )
 from scout.security.audit import AuditLedger
+from scout.security.permissions import PermissionLevel
 from scout.skills import SkillRegistry
-from scout.tools import Approver, ToolContext, ToolRegistry
-from scout.tools.routing import CategoryRouting
+from scout.tools import Approver, ToolContext, ToolRegistry, ToolResult
+from scout.tools.routing import CategoryRouting, likely_categories
 
 logger = get_logger("agent")
 
 # Safety valve: a single model reply may not request more than this many calls.
-MAX_CALLS_PER_ROUND = 6
+MAX_CALLS_PER_ROUND = 10
+# Stateless read-only categories whose calls in one reply may run concurrently.
+# planning/routing/browser mutate shared state and always stay sequential.
+PARALLEL_SAFE_CATEGORIES = frozenset({"web", "system", "filesystem", "memory", "skills"})
 
 
 class AgentCancelled(Exception):
@@ -168,7 +174,11 @@ class Agent:
         token = cancel or CancellationToken()
         EMERGENCY_STOP.register(token)
         plan = PlanTracker()
-        routing = CategoryRouting(self.registry, enabled=self.settings.category_routing)
+        routing = CategoryRouting(
+            self.registry,
+            enabled=self.settings.category_routing,
+            unlocked=likely_categories(message),  # none: the general default set
+        )
         context = replace(
             self.context,
             audit=self.audit,
@@ -185,9 +195,7 @@ class Agent:
                 )
             except Exception as exc:  # recall is best-effort
                 logger.warning("memory recall failed: %s", exc)
-        run_prompt = (
-            f"{self.system_prompt}\n\n{memory_note}" if memory_note else self.system_prompt
-        )
+        run_prompt = f"{self.system_prompt}\n\n{memory_note}" if memory_note else self.system_prompt
 
         def emit(event_type: EventType, **data: object) -> None:
             if events is not None:
@@ -203,6 +211,62 @@ class Agent:
         emit(EventType.AGENT_STARTED, max_steps=self.max_steps)
 
         try:
+            fast = (
+                await try_fast_path(message, self.registry, context)
+                if self.settings.fast_path
+                else None
+            )
+            if fast is not None:
+                for call in fast.calls:
+                    if self.hooks.on_tool_start:
+                        self.hooks.on_tool_start(ToolCall(call.tool, call.arguments))
+                    if self.hooks.on_tool_result:
+                        self.hooks.on_tool_result(ToolCall(call.tool, call.arguments), call.result)
+                    steps.append(
+                        StepRecord(
+                            step=0,
+                            tool=call.tool,
+                            arguments=call.arguments,
+                            ok=call.result.ok,
+                            duration_ms=call.result.duration_ms,
+                            error=call.result.error,
+                        )
+                    )
+                    emit(EventType.TOOL_STARTED, step=0, tool=call.tool, arguments=call.arguments)
+                    emit(
+                        EventType.TOOL_COMPLETED,
+                        step=0,
+                        tool=call.tool,
+                        ok=call.result.ok,
+                        duration_ms=call.result.duration_ms,
+                        error=call.result.error,
+                    )
+                turns.append(AssistantTurn(text=fast.text, tool_calls=[], raw=None))
+                if self.hooks.on_assistant_text:
+                    self.hooks.on_assistant_text(fast.text)
+                duration_ms = int((time.perf_counter() - started_at) * 1000)
+                emit(
+                    EventType.AGENT_SUCCESS,
+                    text=fast.text,
+                    duration_ms=duration_ms,
+                    model_ms=0,
+                    tools=1,
+                )
+                self.audit.record("run_finished", task_id=task_id, status="ok", fast_path=True)
+                if self.memory is not None:
+                    with contextlib.suppress(Exception):
+                        self.memory.record_exchange(self.session_id, message, fast.text)
+                return AgentResult(
+                    text=fast.text,
+                    completed=True,
+                    steps=steps,
+                    turns=turns,
+                    task_id=task_id,
+                    duration_ms=duration_ms,
+                    model_ms=0,
+                    plan=None,
+                )
+
             for step in range(1, self.max_steps + 1):
                 token.raise_if_cancelled()
 
@@ -271,7 +335,7 @@ class Agent:
                         tools_ok=sum(1 for s in steps if s.ok),
                         tools_failed=sum(1 for s in steps if not s.ok),
                     )
-                    if self.memory is not None:
+                    if self.memory is not None and not is_ignored(text):
                         try:
                             self.memory.record_exchange(self.session_id, message, text)
                         except Exception as exc:  # persistence is best-effort
@@ -317,7 +381,25 @@ class Agent:
                         MAX_CALLS_PER_ROUND,
                     )
 
-                for call in reply.tool_calls[:MAX_CALLS_PER_ROUND]:
+                batch = reply.tool_calls[:MAX_CALLS_PER_ROUND]
+                prefetched: dict[int, ToolResult] = {}
+                if self._can_parallelize(batch, calls_made):
+                    token.raise_if_cancelled()
+                    for call in batch:
+                        if self.hooks.on_tool_start:
+                            self.hooks.on_tool_start(call)
+                        emit(
+                            EventType.TOOL_STARTED,
+                            step=step,
+                            tool=call.name,
+                            arguments=call.arguments,
+                        )
+                    outcomes = await asyncio.gather(
+                        *(self.registry.execute_async(c.name, c.arguments, context) for c in batch)
+                    )
+                    prefetched = dict(enumerate(outcomes))
+
+                for index, call in enumerate(batch):
                     token.raise_if_cancelled()
                     calls_made += 1
                     if calls_made > self._max_calls:
@@ -362,16 +444,20 @@ class Agent:
                             arguments=call.arguments,
                         )
 
-                    if self.hooks.on_tool_start:
-                        self.hooks.on_tool_start(call)
-                    emit(
-                        EventType.TOOL_STARTED,
-                        step=step,
-                        tool=call.name,
-                        arguments=call.arguments,
-                    )
-
-                    result = await self.registry.execute_async(call.name, call.arguments, context)
+                    if index in prefetched:
+                        result = prefetched[index]
+                    else:
+                        if self.hooks.on_tool_start:
+                            self.hooks.on_tool_start(call)
+                        emit(
+                            EventType.TOOL_STARTED,
+                            step=step,
+                            tool=call.name,
+                            arguments=call.arguments,
+                        )
+                        result = await self.registry.execute_async(
+                            call.name, call.arguments, context
+                        )
                     logger.info(
                         "tool call",
                         extra={
@@ -548,6 +634,22 @@ class Agent:
             ),
             elapsed_ms,
         )
+
+    def _can_parallelize(self, calls: Sequence[ToolCall], calls_made: int) -> bool:
+        """True when every call is a read-only, stateless, approval-free tool."""
+        if len(calls) < 2 or calls_made + len(calls) > self._max_calls:
+            return False
+        for call in calls:
+            if call.name not in self.registry:
+                return False
+            tool = self.registry.get(call.name)
+            if (
+                tool.permission is not PermissionLevel.READ
+                or tool.effective_category not in PARALLEL_SAFE_CATEGORIES
+                or self.registry.policy.requires_approval(tool)
+            ):
+                return False
+        return True
 
     def _approval_info(self, name: str) -> tuple[bool, str]:
         """Report whether a tool will need the human gate (notification only).

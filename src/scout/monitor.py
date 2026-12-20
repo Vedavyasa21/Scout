@@ -71,8 +71,7 @@ def _default_sampler(settings: Settings) -> Sampler:
         process = str(info.get("process") or "")
         text = ""
         blocked = any(
-            fragment.lower() in title.lower()
-            for fragment in settings.screenshot_blocked_titles
+            fragment.lower() in title.lower() for fragment in settings.screenshot_blocked_titles
         )
         if settings.monitor_ocr and title and not blocked:
             folder = settings.data_dir / "monitor"
@@ -158,11 +157,7 @@ class BackgroundMonitor:
         importance = max(score for score, _, _ in matches)
         if importance < self.threshold:
             return None
-        fresh = [
-            item
-            for item in matches
-            if self._is_fresh(item[1], title)
-        ]
+        fresh = [item for item in matches if self._is_fresh(item[1], title)]
         if not fresh:
             return None
 

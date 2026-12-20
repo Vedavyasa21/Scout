@@ -217,3 +217,58 @@ def test_doctor_reports_the_transcription_engine(settings) -> None:
 
     forced_without_key = settings.model_copy(update={"stt_provider": "groq"})
     assert _check_transcription(forced_without_key).status == WARN
+
+
+def _scripted(monkeypatch, replies):
+    """A Groq provider whose HTTP layer answers from `replies`; records the models used."""
+    import json as _json
+
+    from scout.providers import groq as groq_module
+
+    used: list[str] = []
+
+    def fake_request(self, request, *, wait_on_limit=True):
+        body = request.data
+        used.append(_json.loads(body)["model"] if body[:1] == b"{" else "audio")
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(groq_module.GroqProvider, "_request", fake_request)
+    return groq_module.GroqProvider(model="openai/gpt-oss-20b", api_key="k"), used
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"), [(429, ""), (400, "Failed to parse tool call arguments as JSON")]
+)
+def test_limited_or_confused_model_hands_over_to_the_next_one(monkeypatch, status, detail) -> None:
+    limited = ProviderError("Groq refused.")
+    limited.status, limited.detail = status, detail
+    answer = {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}
+    provider, used = _scripted(monkeypatch, [limited, answer])
+    assert provider.complete(system="s", turns=[UserTurn(text="x")], tools=[]).text == "hi"
+    assert used == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+
+
+def test_unclear_audio_is_rejected_instead_of_becoming_a_task(monkeypatch) -> None:
+    from scout.providers.groq import NoSpeechError
+
+    noise = {"text": "Thank you.", "segments": [
+        {"text": " Thank you.", "avg_logprob": -0.8, "no_speech_prob": 0.9}]}  # fmt: skip
+    clear = {"text": "x", "segments": [
+        {"text": " Open YouTube.", "avg_logprob": -0.2, "no_speech_prob": 0.01}]}  # fmt: skip
+    provider, _used = _scripted(monkeypatch, [noise, clear])
+    with pytest.raises(NoSpeechError):
+        provider.transcribe_audio(b"RIFF")
+    assert provider.transcribe_audio(b"RIFF") == "Open YouTube."
+
+
+def test_tool_schemas_keep_an_argument_named_like_a_keyword() -> None:
+    from scout.providers.groq import _slim
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["maximum"],
+              "properties": {"maximum": {"type": "integer", "maximum": 5}}}  # fmt: skip
+    assert _slim(schema) == {
+        "type": "object", "required": ["maximum"], "properties": {"maximum": {"type": "integer"}}
+    }  # fmt: skip

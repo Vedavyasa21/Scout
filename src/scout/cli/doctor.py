@@ -175,6 +175,21 @@ def _check_transcription(settings: Settings) -> Check:
     return Check("Transcription", OK, f"{provider} (no Groq key configured)")
 
 
+def _check_wake(settings: Settings) -> Check:
+    """Which engine will hear the wake phrase; never claims one that cannot work."""
+    from scout.voice.sapi_wake import SapiWakeDetector
+    from scout.voice.vosk_wake import VoskWakeDetector
+
+    words = ", ".join(settings.wake_words)
+    if VoskWakeDetector(lambda *_: None, tuple(settings.wake_words)).available():
+        return Check("Wake word", OK, f"Vosk offline · {words}")
+    if SapiWakeDetector.available():
+        return Check("Wake word", WARN, "Windows speech only; run `scout wake-setup` for Vosk")
+    if settings.wake_cloud_fallback:
+        return Check("Wake word", WARN, "cloud fallback only (sends ambient audio)")
+    return Check("Wake word", FAIL, "no engine; run `scout wake-setup` (hotkey still works)")
+
+
 def _check_voice_api(settings: Settings) -> Check | None:
     """Report the optional cloud voice API without making a paid request."""
     url = settings.voice_api_url.strip()
@@ -301,14 +316,12 @@ def _check_api(settings: Settings) -> Check:
             return Check(
                 "API round trip",
                 FAIL,
-                f"cloud failed ({primary_error}); local fallback also failed "
-                f"({fallback_error})",
+                f"cloud failed ({primary_error}); local fallback also failed ({fallback_error})",
             )
         return Check(
             "API round trip",
             WARN,
-            f"cloud failed ({primary_error}); local fallback replied: "
-            f"{local[:40] or '(empty)'}",
+            f"cloud failed ({primary_error}); local fallback replied: {local[:40] or '(empty)'}",
         )
     return Check("API round trip", FAIL, primary_error)
 
@@ -332,6 +345,7 @@ def run_doctor(settings: Settings, check_api: bool = False) -> int:
         _check_workspace(settings),
         _check_voice_api(settings),
         _check_transcription(settings),
+        _check_wake(settings),
         _check_speech(settings),
     ):
         if optional is not None:

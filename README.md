@@ -4,7 +4,7 @@ Scout is a secure, extensible command-line personal AI agent for Windows 11 (wit
 
 Scout is **not** a chatbot wrapper. Every capability is a registered tool with a declared input schema, permission level and timeout, executed locally through a policy gate. The language model proposes tool calls; Scout validates and authorizes them.
 
-> **Status: working preview.** Available today: CLI and interactive session, Gemini adapter with token streaming, a **hybrid dual brain** that falls back to a local Ollama model when offline, **category-dispatch tool routing**, async event-driven agent loop with cancellation, bounded tool execution, model-driven plans with a verification pass, read-only system tools, **workspace-confined file writes, edits and deletes**, **protected command execution**, **Git inspection**, **web search and page reading**, **image generation**, desktop control (windows, keyboard, mouse, screenshots, volume), screen perception (active window, region capture and local OCR), app launching, voice commands, **local spoken replies**, **durable SQLite memory** with automatic recall, **markdown skills**, **Google Workspace via an Apps Script bridge**, **WhatsApp Web hand-off**, an opt-in **proactive keyword monitor**, secure approvals, a durable audit ledger, a desktop character, and a floating icon. Browser automation (clicking and filling pages) is **not implemented yet**. See [Roadmap](#roadmap).
+> **Status: working preview.** Available today: CLI and interactive session, Gemini adapter with token streaming, a **hybrid dual brain** that falls back to a local Ollama model when offline, **category-dispatch tool routing**, async event-driven agent loop with cancellation, bounded tool execution, model-driven plans with a verification pass, read-only system tools, **workspace-confined file writes, edits and deletes**, **protected command execution**, **Git inspection**, **web search and page reading**, **image generation**, desktop control (windows, keyboard, mouse, screenshots, volume), screen perception (active window, region capture and local OCR), app launching, voice commands, **local spoken replies**, **durable SQLite memory** with automatic recall, **markdown skills**, **Google Workspace via an Apps Script bridge**, **WhatsApp Web hand-off**, an opt-in **proactive keyword monitor**, secure approvals, a durable audit ledger, a desktop character, a floating icon, an optional **browser agent** (Playwright: open, click, type, read), and an **offline "Hey Scout" wake word** with hands-free follow-up tasks. See [Roadmap](#roadmap).
 
 ## Features
 
@@ -30,7 +30,7 @@ Scout is **not** a chatbot wrapper. Every capability is a registered tool with a
 - **File writes and edits** — `write_file`, `edit_file` (exact-match replacement), `append_file`, `create_directory`, `move_path` and `delete_path`. Paths are resolved and confined to the approved workspaces, parent folders are created deliberately, and credential locations (`.env`, `.ssh`, `.git`, private keys) are refused. Handle sizes are capped; delete is `HIGH_RISK` and always asks.
 - **Protected command execution** — `run_command` runs one allowlisted program with an argument array. There is no shell string, so pipes, redirection, `&&` and shell builtins are not new capabilities. The working directory stays inside a workspace and secret-looking environment variables are stripped before the program starts.
 - **Git inspection** — `git_status`, `git_diff` and `git_log` read a repository inside the workspace without a shell.
-- **Web search and page reading** — `web_search` queries DuckDuckGo's HTML endpoint (no API key) and `fetch_page` returns the readable text and title of a public page. Both refuse loopback, LAN, cloud-metadata and non-80/443 addresses, re-check every redirect, and cap the response size; the egress allowlist still applies. `open_url`/`search_web` remain the opt-in path for showing a page in the browser.
+- **Web search and page reading** — `web_search` gets facts through Groq's hosted search when a Groq key is set (DuckDuckGo's HTML endpoint otherwise) and `fetch_page` returns the readable text and title of a public page. Both refuse loopback, LAN, cloud-metadata and non-80/443 addresses, re-check every redirect, and cap the response size; the egress allowlist still applies. `open_url`/`search_web` remain the opt-in path for showing a page in the browser.
 - **Image generation** — `generate_image` turns a prompt into an image with the Gemini key and saves it under Scout's data directory (`SCOUT_IMAGE_MODEL` names the image-capable model).
 - **Desktop control** — list/focus/minimize windows, type text, press hotkeys, click, scroll, take screenshots, change volume and open URLs.
 - **Screen perception** — inspect the focused window's title, process, pid and bounds; capture the full screen or a rectangular region; read visible text with the local Windows OCR engine. Sensitive focused windows are refused and sensitive background windows are blacked out before an image is saved.
@@ -70,6 +70,17 @@ source .venv/bin/activate
 
 pip install -e ".[dev]"
 ```
+
+**Browser agent (optional).** Lets Scout open pages, click, type and finish web
+tasks itself. It runs in its own Chromium window with a separate profile:
+
+```powershell
+pip install -e ".[browser]"
+playwright install chromium
+```
+
+Set `SCOUT_BROWSER_HEADLESS=true` to hide the window. Buying, sending, deleting
+and form submits ask for approval; passwords and card numbers are never typed.
 
 ## Configuration
 
@@ -118,7 +129,8 @@ scout ask "open notepad"
 | `SCOUT_PROVIDER` | `gemini` | Primary provider adapter (`gemini`, `groq` or `ollama`) |
 | `SCOUT_GROQ_API_KEY` | — | Groq key; enables Groq Whisper transcription and `SCOUT_PROVIDER=groq` |
 | `SCOUT_GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq chat model when Groq is the brain |
-| `SCOUT_GROQ_STT_MODEL` | `whisper-large-v3-turbo` | Groq transcription model |
+| `SCOUT_GROQ_STT_MODEL` | `whisper-large-v3` | Groq transcription model |
+| `SCOUT_STT_LANGUAGE` | `en` | Language you speak to Scout; empty detects it on every request |
 | `SCOUT_GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Groq API base URL |
 | `SCOUT_STT_PROVIDER` | `auto` | Speech-to-text engine: `auto`, `groq` or `gemini` |
 | `SCOUT_API_KEY` | — | Gemini API key (not needed for Groq or local-only Ollama) |
@@ -156,7 +168,7 @@ scout ask "open notepad"
 | `SCOUT_THINKING_LEVEL` | empty | Provider default (fastest here); or `minimal`/`low`/`medium`/`high` |
 | `SCOUT_THINKING_BUDGET` | `-1` | Numeric thinking budget; overrides the level when >= 0 |
 | `SCOUT_VOICE_MAX_SECONDS` | `15` | Max length of one spoken request |
-| `SCOUT_VOICE_SILENCE_SECONDS` | `1.2` | Silence that ends a recording |
+| `SCOUT_VOICE_SILENCE_SECONDS` | `0.9` | Pause that ends a spoken request; raise it if Scout cuts you off |
 | `SCOUT_OVERLAY_OPACITY` | `0.65` | Floating icon opacity |
 | `SCOUT_OVERLAY_LABEL` | `scout` | Custom label shown on the floating overlay |
 | `SCOUT_MAX_TOOL_STEPS` | `8` | Max model↔tool round trips per request |
@@ -170,6 +182,8 @@ scout ask "open notepad"
 | `SCOUT_SCREENSHOT_RETENTION_DAYS` | `7` | Delete screenshots older than this (0 keeps them) |
 | `SCOUT_SCREENSHOT_MAX_FILES` | `50` | Keep at most this many screenshots (0 disables the cap) |
 | `SCOUT_WAKE_CLOUD_FALLBACK` | `false` | Allow cloud recognition of wake audio; local/hotkey is the default |
+| `SCOUT_WAKE_WORDS` | `hey scout, scout, hey scott, hey claude, …` | Comma-separated wake phrases for the offline engines (one list for both) |
+| `SCOUT_MIC_DEVICE` | empty | Microphone index or part of its name (`scout wake-test --list`); empty is the Windows default |
 | `SCOUT_TOOL_TIMEOUT` | `60` | Per-tool timeout (seconds) |
 | `SCOUT_REQUEST_TIMEOUT` | `120` | Provider request timeout (seconds) |
 | `SCOUT_MAX_RETRIES` | `2` | Retries for transient provider failures |
@@ -222,7 +236,8 @@ scout ask "Check my system performance"
 scout ask "Find my gem5 project"
 scout ask "Open VS Code"
 scout voice                            # push-to-talk loop
-scout overlay                          # floating icon (click to talk)
+scout overlay                          # assistant panel, waiting for "Hey Scout"
+scout autostart on                     # run from this folder: start at every sign-in
 scout tools                            # list registered tools
 scout audit                            # recent approval/tool ledger
 scout status                           # provider, fallback, memory, skills
@@ -243,8 +258,8 @@ Interactive commands: `/exit`, `/clear`, `/tools`, `/help`.
 
 ```bash
 scout voice      # terminal loop: speak, Scout transcribes and runs it
-scout overlay    # companion + small always-on-top orb (65% opacity by default)
-scout overlay --no-companion   # orb only
+scout overlay    # companion + small always-on-top strip that opens into the panel
+scout overlay --no-companion   # no character
 ```
 
 - **Click Scout** (the character) to bring up the assistant and start listening; drag him to move him; right-click him to stop, hide or quit.
@@ -255,7 +270,12 @@ scout overlay --no-companion   # orb only
 - Actions that change the machine open a confirmation dialog; high-risk actions ask you to type `allow`. The dialog offers Allow once, Allow for session, Deny and Stop Scout.
 - Say "exit", "quit" or "stop listening" to end `scout voice`.
 - Microphone access is required. If capture fails, Scout shows the reason instead of guessing.
-- Wake-word audio is **not sent to a cloud recognizer by default**. Say "Hey Scout" only when a local custom detector is installed; `Ctrl+Alt+S` always works. Set `SCOUT_WAKE_CLOUD_FALLBACK=true` to opt into cloud recognition.
+- **Hey Scout, hands-free.** Run `scout wake-setup` once (downloads the ~40 MB offline Vosk model), check it with `scout wake-test`, then start `scout overlay` (waits for the phrase) or `scout enable` (listens at once). `scout doctor` shows which wake engine is active; the tray tooltip says so too, and Scout warns when none can work. Without the Vosk model it falls back to the Windows speech engine; `Ctrl+Alt+S` always works.
+- **Conversation mode.** After "Hey Scout" the microphone stays open: every sentence is a task, you can say it in one breath ("Hey Scout, open notepad"), and tasks said while Scout works queue up (5 at most, shown in the HUD). Say "stop" or "cancel" to stop the current task and clear the queue, and "goodbye" or "that's all" (or click ✕) to end; 60 s with nothing to do ends it too. Speech is ignored while Scout reads a reply aloud, so it doesn't hear itself; turn on `SCOUT_SPEAK_REPLIES=true` for spoken answers.
+- **Always on.** `scout autostart on` starts Scout at sign-in. Hiding the panel keeps the wake phrase listening; only *Quit Scout* in the tray or right-click menu ends it. Starting Scout twice opens the running copy. After sleep or a microphone change the wake engine reopens the microphone by itself.
+- **Groq free tier.** Limits count per model, so a rate-limited request moves to the next Groq model before the configured fallback provider is used. Speech works the same way (about 10 transcriptions a minute per Whisper model), so a TV or video near the microphone during a conversation uses the allowance up; overheard speech does not keep the conversation open.
+- **What leaves the computer.** Wake-phrase audio stays local (Vosk or Windows speech) unless `SCOUT_WAKE_CLOUD_FALLBACK=true`. Each spoken *request* is sent to the transcription provider (Groq or Gemini, see `scout doctor`) and its text to the model provider. There is no local speech-to-text yet.
+- Approval dialogs still need a click; voice is ignored while one is open. Keep `SCOUT_FULL_ACCESS=false` if you leave hands-free mode running.
 - Change the icon opacity with `SCOUT_OVERLAY_OPACITY` (0.3–1.0).
 
 ### Cloud voice API
@@ -346,7 +366,7 @@ src/scout/
 ├── security/      Workspace checks, permission policy, audit, egress, credentials
 ├── perception.py  Active window, region capture, privacy masks, local OCR
 ├── voice/         Recording, transcription and local TTS
-├── desktop/       Floating icon overlay
+├── desktop/       Assistant panel, tray and character
 ├── config/        Pydantic settings
 ├── logging/       Structured logging + redaction
 └── main.py        Entry point
@@ -379,12 +399,13 @@ ruff format .       # format
 - The planner is model-driven: it is only as good as the model's `update_plan` calls, and verification is one extra bounded turn, not a formal proof.
 - Stop is cooperative: it cancels between model chunks and before the next tool call, but a tool already running in a thread is not killed.
 - Overlay approvals are modal dialogs on the GUI thread; they time out to denial after 120 seconds.
-- Wake-word privacy is enforced by disabling cloud recognition by default; local wake detection currently requires a custom detector. The Windows hotkey is always local.
+- Wake detection is local (Vosk small English model, Windows speech fallback); only phrases whose words are in the model's vocabulary work ("Malvi" is not, hence the "mulvey" alias). Accuracy depends on your microphone and room; check with `scout wake-test`.
+- Spoken requests are transcribed in the cloud (Groq or Gemini); offline speech-to-text is not implemented.
 - Audit records redact obvious secret keys and truncate values, but they are local files: protect the data directory accordingly.
 - Screen OCR uses the installed Windows OCR language and runs through PowerShell; it is Windows-only and capped at 20,000 characters. UI automation still acts on screen coordinates rather than accessibility elements.
 - `run_command` has no shell: no pipes, redirection, `&&`, environment assignment or shell builtins, and only allowlisted programs run. High-risk deletion is a separate, always-confirmed tool.
-- Web search uses DuckDuckGo's HTML endpoint, which may rate-limit Scout; `fetch_page` does not execute JavaScript, so script-rendered pages can look empty.
-- There is no browser automation: Scout can read a page but cannot click or fill it.
+- Without a Groq key, web search uses DuckDuckGo's HTML endpoint, which often answers with a CAPTCHA and then fails; `fetch_page` does not execute JavaScript, so script-rendered pages can look empty.
+- The browser agent is optional (`pip install -e ".[browser]"` plus `playwright install chromium`); it refuses password and card fields and asks before buying, sending or deleting.
 - Image generation needs the Gemini provider and an image-capable `SCOUT_IMAGE_MODEL`; the model name may need updating when Google changes releases.
 - Spoken replies are sequential: Scout synthesizes and plays the final answer after the model finishes; speech is not streamed sentence by sentence.
 - The voice API adapter assumes the OpenAI-compatible routes and payloads above. A service with a different contract needs a small mapping change. Audio playback needs WAV or one of `afplay`/`paplay`/`aplay`/`ffplay`.
@@ -399,13 +420,13 @@ ruff format .       # format
 1. **Milestone 1** — CLI, config, provider, bounded loop, registry, read-only tools. ✅
 2. **Milestone 2** — approval policy and interactive confirmations ✅; secure-by-default access, overlay approval dialogs, emergency stop, audit ledger and plans/verification ✅; SQLite memory and transcript recall ✅.
 3. **Milestone 3** — filesystem writes ✅, protected command execution ✅, developer/Git tools ✅.
-4. **Milestone 4** — web search and page reading ✅, image generation ✅; browser automation and document processing still to come.
-5. **Milestone 5** — voice input and floating icon ✅; local spoken replies ✅; wake word still needs a local custom detector.
+4. **Milestone 4** — web search and page reading ✅, image generation ✅, browser automation ✅; document processing still to come.
+5. **Milestone 5** — voice input and floating icon ✅; local spoken replies ✅; offline wake word and hands-free conversation mode ✅; local speech-to-text and spoken approvals still to come.
 6. **Upgrade Phase 1** — async event pipeline, streaming, cancellation, regression fixes ✅.
 7. **Upgrade Phase 2** — secure defaults, permission manager, planner/verifier, audit ledger, overlay token streaming, credential storage and privacy controls ✅.
 8. **Upgrade Phase 3** — active-window/screen-region perception, local OCR and privacy masks ✅.
 9. **Upgrade Phase 4** — SQLite memory ✅, local TTS ✅, markdown skills ✅, Google Workspace ✅, WhatsApp hand-off ✅, proactive monitor ✅, hybrid offline brain ✅.
-10. **Upgrade Phase 5+** — developer tools (file writes ✅, protected shell ✅, Git ✅), web research ✅, image generation ✅; browser automation, document processing, a local wake-word detector, multi-agent workflows and release engineering are still to come.
+10. **Upgrade Phase 5+** — developer tools (file writes ✅, protected shell ✅, Git ✅), web research ✅, image generation ✅; browser automation ✅, local wake word ✅; document processing, multi-agent workflows and release engineering are still to come.
 11. **Milestone 6** — plugin SDK, packaging, public release.
 
 ## Contributing

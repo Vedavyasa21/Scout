@@ -204,3 +204,216 @@ def test_search_web_opens_browser(settings, monkeypatch) -> None:
     assert result.ok
     assert len(opened_urls) == 1
     assert "google.com/search?q=python+tutorial" in opened_urls[0]
+
+
+def test_launch_app_falls_back_to_store_apps(settings, monkeypatch) -> None:
+    monkeypatch.setattr(desktop, "find_shortcuts", lambda _query: [])
+    monkeypatch.setattr(
+        desktop,
+        "find_start_apps",
+        lambda _query: [
+            {"name": "Calculator", "app_id": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"}
+        ],
+    )
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda cmd, **_kw: spawned.append(cmd))
+
+    result = desktop.launch_app({"name": "calculator"}, _context(settings))
+    assert result.ok
+    assert result.data["application"] == "Calculator"
+    assert result.data["source"] == "apps_folder"
+    assert spawned == [
+        ["explorer.exe", "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"]
+    ]
+
+
+def test_media_control_presses_media_key(settings, monkeypatch) -> None:
+    gui = FakeGui()
+    gui.KEYBOARD_KEYS.extend(["playpause", "nexttrack", "prevtrack", "stop"])
+    monkeypatch.setattr(desktop, "_gui", lambda: gui)
+
+    result = desktop.media_control({"action": "play_pause"}, _context(settings))
+    assert result.ok
+    assert gui.pressed == ["playpause"]
+
+
+def test_open_system_setting_uses_allowlisted_uri(settings, monkeypatch) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(desktop.os, "name", "nt")
+    monkeypatch.setattr(desktop.os, "startfile", opened.append, raising=False)
+
+    ok_res = desktop.open_system_setting({"page": "wifi"}, _context(settings))
+    assert ok_res.ok
+    assert opened == ["ms-settings:network-wifi"]
+
+    bad_res = desktop.open_system_setting({"page": "registry"}, _context(settings))
+    assert not bad_res.ok
+
+
+def test_clipboard_tools_require_confirmation() -> None:
+    tools = {tool.name: tool for tool in build_registry().all()}
+    assert tools["clipboard_get"].permission is PermissionLevel.EXECUTE
+    assert tools["clipboard_get"].requires_confirmation is True
+    assert tools["clipboard_set"].permission is PermissionLevel.EXECUTE
+    assert tools["clipboard_set"].requires_confirmation is True
+    assert tools["open_system_setting"].permission is PermissionLevel.LOW_RISK
+    assert tools["media_control"].permission is PermissionLevel.LOW_RISK
+    assert tools["play_youtube"].permission is PermissionLevel.LOW_RISK
+    assert tools["browser_list_tabs"].permission is PermissionLevel.READ
+    assert tools["browser_control"].permission is PermissionLevel.EXECUTE
+    assert tools["ui_elements"].permission is PermissionLevel.LOW_RISK
+    assert tools["click_element"].permission is PermissionLevel.EXECUTE
+
+
+def test_play_youtube_opens_direct_watch_url(settings, monkeypatch) -> None:
+    from scout.security.net import Fetched
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        desktop,
+        "fetch_url",
+        lambda *_a, **_k: Fetched(
+            url="https://www.youtube.com/results?search_query=lofi",
+            content_type="text/html",
+            body=b'<html>"videoId":"dQw4w9WgXcQ"</html>',
+            truncated=False,
+        ),
+    )
+    monkeypatch.setattr(desktop.webbrowser, "open", lambda url, **_k: opened.append(url) or True)
+
+    result = desktop.play_youtube({"query": "lofi"}, _context(settings))
+    assert result.ok
+    assert result.data["video_id"] == "dQw4w9WgXcQ"
+    assert opened == ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+
+
+def test_browser_list_tabs_and_switch_tab_by_title(settings, monkeypatch) -> None:
+    chrome = FakeWindow("YouTube - Google Chrome", active=True)
+    gui = FakeGui()
+    monkeypatch.setattr(desktop, "_windows", lambda: FakeGw([chrome], active=chrome))
+    monkeypatch.setattr(desktop, "_gui", lambda: gui)
+    monkeypatch.setattr(
+        desktop,
+        "_run_uia_script",
+        lambda _s, env_extra=None: (
+            True,
+            [
+                {"index": 1, "title": "Gmail", "selected": False, "x": 120, "y": 20},
+                {"index": 2, "title": "YouTube", "selected": True, "x": 280, "y": 20},
+            ],
+            "",
+        ),
+    )
+
+    tabs_res = desktop.browser_list_tabs({}, _context(settings))
+    assert tabs_res.ok
+    assert tabs_res.data["count"] == 2
+
+    sw_res = desktop.browser_control(
+        {"action": "switch_tab", "tab_title": "gmail"}, _context(settings)
+    )
+    assert sw_res.ok
+    assert gui.clicks == [{"x": 120, "y": 20}]
+
+
+def test_click_element_finds_and_types(settings, monkeypatch) -> None:
+    app_win = FakeWindow("YouTube - Google Chrome", active=True)
+    gui = FakeGui()
+    gui.KEYBOARD_KEYS.extend(["enter"])
+    monkeypatch.setattr(desktop, "_windows", lambda: FakeGw([app_win], active=app_win))
+    monkeypatch.setattr(desktop, "_gui", lambda: gui)
+    monkeypatch.setattr(
+        desktop,
+        "_run_uia_script",
+        lambda _s, env_extra=None: (
+            True,
+            [
+                {
+                    "name": "Search",
+                    "control_type": "Edit",
+                    "x": 500,
+                    "y": 90,
+                    "width": 200,
+                    "height": 30,
+                }
+            ],
+            "",
+        ),
+    )
+
+    res = desktop.click_element(
+        {"name": "Search", "text": "skyfall", "press_enter": True}, _context(settings)
+    )
+    assert res.ok
+    assert gui.clicks[0]["x"] == 500
+    assert gui.clicks[0]["y"] == 90
+    assert gui.typed == ["skyfall"]
+    assert gui.pressed == ["enter"]
+
+
+def test_launch_app_filters_uninstall_noise_and_uses_aliases(
+    settings, monkeypatch, tmp_path: Path
+) -> None:
+    app_lnk = tmp_path / "Visual Studio Code.lnk"
+    noise_lnk = tmp_path / "Uninstall Visual Studio Code.lnk"
+    app_lnk.write_text("")
+    noise_lnk.write_text("")
+    monkeypatch.setattr(
+        desktop, "find_shortcuts", lambda q: [noise_lnk, app_lnk] if "visual" in q.lower() else []
+    )
+    monkeypatch.setattr(desktop, "_find_shortcuts_by_tokens", lambda _q: [])
+    monkeypatch.setattr(desktop, "find_start_apps", lambda _q: [])
+    launched: list[Path] = []
+    monkeypatch.setattr(desktop.os, "startfile", launched.append, raising=False)
+
+    res = desktop.launch_app({"name": "vs code"}, _context(settings))
+    assert res.ok
+    assert res.data["application"] == "Visual Studio Code"
+    assert launched == [app_lnk]
+
+
+def test_launch_app_deduplicates_identical_shortcut_names(
+    settings, monkeypatch, tmp_path: Path
+) -> None:
+    first = tmp_path / "a" / "Visual Studio Code.lnk"
+    second = tmp_path / "b" / "Visual Studio Code.lnk"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_text("")
+    second.write_text("")
+    monkeypatch.setattr(desktop, "find_shortcuts", lambda _q: [first, second])
+    launched: list[Path] = []
+    monkeypatch.setattr(desktop.os, "startfile", launched.append, raising=False)
+
+    res = desktop.launch_app({"name": "Visual Studio Code"}, _context(settings))
+    assert res.ok
+    assert launched == [first]
+
+
+def test_switch_app_matches_process_name_and_cycles_windows(settings, monkeypatch) -> None:
+    spotify = FakeWindow("Blinding Lights - The Weeknd")
+    spotify.process = "Spotify.exe"
+    chrome_a = FakeWindow("Docs - Google Chrome", active=True)
+    chrome_a.process = "chrome.exe"
+    chrome_b = FakeWindow("YouTube - Google Chrome")
+    chrome_b.process = "chrome.exe"
+
+    monkeypatch.setattr(
+        desktop,
+        "_windows",
+        lambda: FakeGw([chrome_a, spotify, chrome_b], active=chrome_a),
+    )
+
+    res_spotify = desktop.switch_app({"name": "spotify"}, _context(settings))
+    assert res_spotify.ok
+    assert res_spotify.data["switched_to"] == "Blinding Lights - The Weeknd"
+    assert spotify.actions == ["activate"]
+
+    res_chrome = desktop.switch_app({"name": "chrome"}, _context(settings))
+    assert res_chrome.ok
+    assert res_chrome.data["switched_to"] == "YouTube - Google Chrome"
+    assert chrome_b.actions == ["activate"]
+
+    res_missing = desktop.switch_app({"name": "discord"}, _context(settings))
+    assert not res_missing.ok
+    assert "launch_app" in (res_missing.error or "")

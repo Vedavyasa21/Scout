@@ -91,10 +91,14 @@ STATE_ALIASES = {
     "sleeping": "sleeping",
     "sleep": "sleeping",
     "resting": "sleeping",
+    "nap": "sleeping",
+    "happy": "happy",
+    "petted": "happy",
+    "excited": "happy",
 }
 
 # States that play once and then settle back to idle on their own.
-TRANSIENT_STATES = {"success": 2.0, "error": 2.6, "cancelled": 1.8}
+TRANSIENT_STATES = {"success": 2.0, "error": 2.6, "cancelled": 1.8, "happy": 1.8}
 
 BUBBLES = {
     "idle": "Ready",
@@ -104,7 +108,14 @@ BUBBLES = {
     "success": "Done!",
     "error": "Something went wrong",
     "cancelled": "Stopped",
+    "happy": "Hehe, ready to help!",
 }
+
+_PET_MESSAGES = (
+    "Hehe, ready to help!",
+    "Purring along!",
+    "Need me to open something?",
+)
 
 
 def normalize_state(state: str) -> str:
@@ -179,11 +190,14 @@ class ScoutCharacterWidget(QWidget):
     activated = pyqtSignal()
     quit_requested = pyqtSignal()
     stop_requested = pyqtSignal()
+    type_requested = pyqtSignal()
+    voiceover_toggled = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedSize(WIDGET_W, WIDGET_H)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._time = 0.0
@@ -195,6 +209,14 @@ class ScoutCharacterWidget(QWidget):
         self._next_blink = 2.6
         self._blink_left = 0.0
         self._bubble_text = ""
+        self._custom_bubble = ""
+        self._hovered = False
+        self._hover_pill = ""
+        self._mic_level = 0.0
+        self._voiceover_enabled = False
+        self._pet_distance = 0.0
+        self._last_hover_pos: QPoint | None = None
+        self._pet_count = 0
 
         self._press_global: QPoint | None = None
         self._window_origin: QPoint | None = None
@@ -213,6 +235,36 @@ class ScoutCharacterWidget(QWidget):
     def state(self) -> str:
         return self._state
 
+    def set_voiceover_enabled(self, enabled: bool) -> None:
+        self._voiceover_enabled = bool(enabled)
+        self.update()
+
+    def set_mic_level(self, level: float) -> None:
+        normalized = max(0.0, min(1.0, (level - 120.0) / 2200.0))
+        self._mic_level = 0.6 * self._mic_level + 0.4 * normalized
+        self.update()
+
+    def say(self, text: str, duration: float = 2.6) -> None:
+        """Show a short friendly speech bubble above Scout."""
+        self._custom_bubble = text.strip()
+        self._bubble_since = self._time
+        self._bubble_until = self._time + duration
+        self.update()
+
+    def pet(self) -> None:
+        """Trigger a playful happy reaction when the user pets Scout."""
+        if self._state in {"listening", "thinking", "working", "speaking"}:
+            return
+        self._pet_count += 1
+        msg = _PET_MESSAGES[(self._pet_count - 1) % len(_PET_MESSAGES)]
+        self._state = "happy"
+        self._detail = ""
+        self._custom_bubble = msg
+        self._since = self._time
+        self._bubble_since = self._time
+        self._bubble_until = self._time + 2.4
+        self.update()
+
     def set_state(self, state: str, detail: str = "") -> None:
         """React to an assistant event. Safe to call from the GUI thread."""
         target = normalize_state(state)
@@ -220,6 +272,9 @@ class ScoutCharacterWidget(QWidget):
             return
         self._state = target
         self._detail = detail.strip()
+        self._custom_bubble = ""
+        if target != "listening":
+            self._mic_level = 0.0
         self._since = self._time
         self._bubble_since = self._time
         self._bubble_until = self._time + (4.5 if target in TRANSIENT_STATES else 3.2)
@@ -243,9 +298,10 @@ class ScoutCharacterWidget(QWidget):
         if duration is not None and self._time - self._since >= duration:
             self._state = "idle"
             self._detail = ""
+            self._custom_bubble = ""
             self._since = self._time
 
-        if self._state == "idle" and self._time - self._since > 150.0:
+        if self._state == "idle" and not self._hovered and self._time - self._since > 150.0:
             self._state = "sleeping"
             self._since = self._time
             self._bubble_until = 0.0
@@ -384,6 +440,19 @@ class ScoutCharacterWidget(QWidget):
             pose.cape = math.sin(t * 1.4) * 2.0
             pose.antenna = -3.0 + math.sin(t * 3.0) * 1.5
 
+        elif self._state == "happy":
+            pose.bob = -abs(math.sin(t * 7.5)) * 6.0
+            pose.happy = True
+            pose.mouth = 0.72
+            pose.sparkle = 1.0
+            pose.tilt = math.sin(t * 6.5) * 5.0
+            pose.right_paw = (194.0, 82.0 + math.sin(t * 9.0) * 10.0)
+            pose.right_elbow = (184.0, 138.0)
+            pose.left_paw = (32.0, 86.0 - math.sin(t * 9.0) * 10.0)
+            pose.left_elbow = (42.0, 140.0)
+            pose.cape = math.sin(t * 6.5) * 5.0
+            pose.antenna = math.sin(t * 8.0) * 5.2
+
         elif self._state == "sleeping":
             pose.eye_open = 0.0
             pose.tilt = 8.0
@@ -416,6 +485,8 @@ class ScoutCharacterWidget(QWidget):
         return max(0.0, min(fade_in, fade_out))
 
     def _bubble_label(self) -> str:
+        if self._custom_bubble:
+            return self._custom_bubble
         if self._state == "working":
             return f"Working · {self._detail}" if self._detail else "Working…"
         if self._state == "error" and self._detail:
@@ -501,9 +572,13 @@ class ScoutCharacterWidget(QWidget):
             self._draw_thoughts(painter)
         if pose.sleeping:
             self._draw_sleep(painter)
+        if self._state == "listening":
+            self._draw_listening_waves(painter, pose)
 
         painter.restore()
         self._draw_bubble(painter)
+        if self._hovered:
+            self._draw_quick_pills(painter)
 
     def _draw_halo(self, painter: QPainter) -> None:
         gradient = QRadialGradient(QPointF(110.0, 108.0), 120.0)
@@ -828,6 +903,12 @@ class ScoutCharacterWidget(QWidget):
             self._draw_eye(painter, (88.0, 96.0), pose.look_x, pose.look_y, pose.eye_open)
             self._draw_eye(painter, (136.0, 96.0), pose.look_x, pose.look_y, pose.eye_open)
 
+        if self._state == "happy":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 130, 165, 110))
+            painter.drawEllipse(QPointF(72.0, 114.0), 8.5, 4.8)
+            painter.drawEllipse(QPointF(152.0, 114.0), 8.5, 4.8)
+
         # Tiny nose and mouth.
         nose = QPainterPath(QPointF(108.5, 112.0))
         nose.lineTo(QPointF(115.5, 112.0))
@@ -999,7 +1080,87 @@ class ScoutCharacterWidget(QWidget):
             painter.drawText(QPointF(x, y), "z")
         painter.restore()
 
+    def _draw_listening_waves(self, painter: QPainter, pose: _Pose) -> None:
+        painter.save()
+        tip = QPointF(100.0 + pose.antenna * 1.1, 15.0 - abs(pose.antenna) * 0.35)
+        boost = 1.0 + 0.8 * self._mic_level
+        for idx in range(3):
+            phase = (self._time * 1.8 + idx * 0.33) % 1.0
+            radius = (8.0 + phase * 18.0) * boost
+            alpha = int(170 * (1.0 - phase))
+            pen = QPen(QColor(79, 227, 247, max(0, alpha)), 1.8)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(tip, radius, radius)
+        painter.restore()
+
+    def _quick_pills(self) -> list[tuple[str, QPointF, str]]:
+        busy = self._state in {"listening", "thinking", "working", "speaking"}
+        primary_id = "stop" if busy else "talk"
+        primary_icon = "■" if busy else "🎙"
+        voice_icon = "🔊" if self._voiceover_enabled else "🔇"
+        return [
+            (primary_id, QPointF(26.0, 260.0), primary_icon),
+            ("type", QPointF(218.0, 260.0), "⌨"),
+            ("voiceover", QPointF(218.0, 222.0), voice_icon),
+        ]
+
+    def _pill_at(self, pos: QPointF) -> str:
+        for pill_id, center, _icon in self._quick_pills():
+            if math.hypot(pos.x() - center.x(), pos.y() - center.y()) <= 16.0:
+                return pill_id
+        return ""
+
+    def _draw_quick_pills(self, painter: QPainter) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        font = QFont("Segoe UI Emoji", 9)
+        painter.setFont(font)
+        for pill_id, center, icon in self._quick_pills():
+            hovered = self._hover_pill == pill_id
+            if pill_id == "stop":
+                bg = QColor(254, 226, 226, 245) if hovered else QColor(254, 242, 242, 235)
+                border = QColor("#f87171")
+                fg = QColor("#dc2626")
+            elif pill_id == "voiceover" and self._voiceover_enabled:
+                bg = QColor(224, 242, 254, 245) if hovered else QColor(237, 233, 254, 235)
+                border = QColor("#8b5cf6")
+                fg = QColor("#6d28d9")
+            else:
+                bg = QColor(241, 245, 249, 245) if hovered else QColor(255, 255, 255, 230)
+                border = QColor("#8b5cf6") if hovered else QColor("#cbd5e1")
+                fg = QColor("#0f172a")
+            painter.setBrush(QBrush(bg))
+            painter.setPen(QPen(border, 1.4))
+            painter.drawEllipse(center, 14.0, 14.0)
+            painter.setPen(fg)
+            painter.drawText(
+                QRectF(center.x() - 14.0, center.y() - 14.0, 28.0, 28.0),
+                int(Qt.AlignmentFlag.AlignCenter),
+                icon,
+            )
+        painter.restore()
+
     # ------------------------------------------------------------------ Mouse
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self._pet_distance = 0.0
+        self._last_hover_pos = None
+        if self._state == "sleeping":
+            self._state = "idle"
+            self._since = self._time
+            self.say("Hey! Ready when you are", 2.2)
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._hover_pill = ""
+        self._pet_distance = 0.0
+        self._last_hover_pos = None
+        self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1009,16 +1170,42 @@ class ScoutCharacterWidget(QWidget):
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._press_global is None or self._window_origin is None:
-            return
-        if not (event.buttons() & Qt.MouseButton.LeftButton):
-            return
-        delta = event.globalPosition().toPoint() - self._press_global
-        if not self._dragging and delta.manhattanLength() > 4:
-            self._dragging = True
-        if self._dragging:
-            self.window().move(self._window_origin + delta)
-            event.accept()
+        pos = event.position()
+        if (
+            self._press_global is not None
+            and self._window_origin is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+        ):
+            delta = event.globalPosition().toPoint() - self._press_global
+            if not self._dragging and delta.manhattanLength() > 4:
+                self._dragging = True
+            if self._dragging:
+                self.window().move(self._window_origin + delta)
+                event.accept()
+                return
+
+        if self._hovered:
+            pill = self._pill_at(pos)
+            if pill != self._hover_pill:
+                self._hover_pill = pill
+                self.update()
+            # Head-pat / petting gesture over Scout's fluffy head triggers happy reaction.
+            if (
+                not pill
+                and CHAR_Y <= pos.y() <= CHAR_Y + 125.0
+                and CHAR_X + 35.0 <= pos.x() <= CHAR_X + 185.0
+            ):
+                cur = pos.toPoint()
+                if self._last_hover_pos is not None:
+                    step = (cur - self._last_hover_pos).manhattanLength()
+                    if 2 <= step <= 60:
+                        self._pet_distance += step
+                        if self._pet_distance >= 95.0:
+                            self._pet_distance = 0.0
+                            self.pet()
+                self._last_hover_pos = cur
+            else:
+                self._last_hover_pos = None
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1032,11 +1219,22 @@ class ScoutCharacterWidget(QWidget):
             if callable(saver):
                 saver()
         else:
-            self.activated.emit()
+            pill = self._pill_at(event.position())
+            if pill == "stop":
+                self.stop_requested.emit()
+            elif pill == "type":
+                self.type_requested.emit()
+            elif pill == "voiceover":
+                self.voiceover_toggled.emit()
+            else:
+                self.activated.emit()
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        self.activated.emit()
+        if self._pill_at(event.position()):
+            event.accept()
+            return
+        self.type_requested.emit()
         event.accept()
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
@@ -1061,8 +1259,18 @@ class ScoutCharacterWidget(QWidget):
         )
         talk = menu.addAction("🎙️ Talk to Scout")
         talk.triggered.connect(self.activated.emit)
+        type_act = menu.addAction("⌨️ Type a Prompt...")
+        type_act.triggered.connect(self.type_requested.emit)
+        voice_label = "🔊 Voiceover: On" if self._voiceover_enabled else "🔇 Voiceover: Off"
+        voice_act = menu.addAction(voice_label)
+        voice_act.triggered.connect(self.voiceover_toggled.emit)
         stop = menu.addAction("■ Stop Scout")
         stop.triggered.connect(self.stop_requested.emit)
+        menu.addSeparator()
+        pet_act = menu.addAction("✨ Pat Scout")
+        pet_act.triggered.connect(self.pet)
+        nap_act = menu.addAction("💤 Take a Nap")
+        nap_act.triggered.connect(lambda: self.set_state("sleeping"))
         hide = menu.addAction("🙈 Hide Scout")
         hide.triggered.connect(lambda: self.window().hide())
         menu.addSeparator()
@@ -1077,6 +1285,8 @@ class ScoutCompanionWindow(QWidget):
     summon_requested = pyqtSignal()
     quit_requested = pyqtSignal()
     stop_requested = pyqtSignal()
+    type_requested = pyqtSignal()
+    voiceover_toggled = pyqtSignal()
 
     def __init__(self, data_dir: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1095,12 +1305,20 @@ class ScoutCompanionWindow(QWidget):
         self.character.activated.connect(self.summon_requested.emit)
         self.character.quit_requested.connect(self.quit_requested.emit)
         self.character.stop_requested.connect(self.stop_requested.emit)
+        self.character.type_requested.connect(self.type_requested.emit)
+        self.character.voiceover_toggled.connect(self.voiceover_toggled.emit)
 
         self._data_dir = data_dir
         self._place()
 
     def set_state(self, state: str, detail: str = "") -> None:
         self.character.set_state(state, detail)
+
+    def set_mic_level(self, level: float) -> None:
+        self.character.set_mic_level(level)
+
+    def set_voiceover_enabled(self, enabled: bool) -> None:
+        self.character.set_voiceover_enabled(enabled)
 
     def _position_file(self) -> Path | None:
         if self._data_dir is None:

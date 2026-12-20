@@ -18,11 +18,9 @@ def test_registry_groups_tools_into_stable_categories() -> None:
     registry = build_registry()
     catalog = registry.categories()
     assert len(catalog) >= 11
-    assert {"system", "desktop", "web", "filesystem", "applications", "workspace"} <= set(
-        catalog
-    )
+    assert {"system", "desktop", "web", "filesystem", "applications", "workspace"} <= set(catalog)
     assert set(catalog["web"]) == {"open_url", "search_web", "web_search", "fetch_page"}
-    assert {"developer", "media"} <= set(catalog)
+    assert {"developer", "media", "browser"} <= set(catalog)
     assert "delete_path" in catalog["filesystem"]
     assert "run_command" in catalog["developer"]
     assert "list_windows" in catalog["desktop"]
@@ -65,7 +63,8 @@ def test_disabled_routing_exposes_everything() -> None:
 def test_use_category_reports_loaded_tools() -> None:
     registry = build_registry()
     context = ToolContext(
-        settings=SimpleNamespace(), routing=CategoryRouting(registry)  # type: ignore[arg-type]
+        settings=SimpleNamespace(),
+        routing=CategoryRouting(registry),  # type: ignore[arg-type]
     )
     result = use_category({"category": "workspace"}, context)
     assert result.ok
@@ -107,7 +106,7 @@ def test_agent_loads_a_category_mid_run(settings) -> None:
         settings=settings,
         approver=AllowAllApprover(),
     )
-    result = agent.run("show me the windows")
+    result = agent.run("help me with this")
 
     assert result.completed
     assert result.steps[0].ok
@@ -123,7 +122,7 @@ def test_prompt_lists_categories_and_dispatcher(settings) -> None:
     prompt = build_system_prompt(settings, registry.all(), categories=registry.categories())
     assert "use_category" in prompt
     assert "workspace" in prompt
-    assert "- desktop (" in prompt
+    assert "- desktop:" in prompt
 
 
 def test_agent_with_routing_disabled_sees_every_tool(settings) -> None:
@@ -133,3 +132,30 @@ def test_agent_with_routing_disabled_sees_every_tool(settings) -> None:
     agent.run("hello")
     assert "list_windows" in provider.tools_seen[0]
     assert "gmail_search" in provider.tools_seen[0]
+
+
+def test_use_category_loads_multiple_categories_at_once() -> None:
+    registry = build_registry()
+    context = ToolContext(
+        settings=SimpleNamespace(),
+        routing=CategoryRouting(registry),  # type: ignore[arg-type]
+    )
+    result = use_category({"categories": ["desktop", "applications"]}, context)
+    assert result.ok
+    assert set(result.data["categories"]) == {"desktop", "applications"}
+    assert "click_element" in result.data["loaded_tools"]
+    assert "open_file" in result.data["loaded_tools"]
+
+
+def test_search_tools_finds_and_unlocks_matching_categories() -> None:
+    from scout.tools.routing import search_tools
+
+    registry = build_registry()
+    routing = CategoryRouting(registry, enabled=True)
+    context = ToolContext(settings=SimpleNamespace(), routing=routing)  # type: ignore[arg-type]
+    result = search_tools({"query": "tab"}, context)
+    assert result.ok
+    names = {item["name"] for item in result.data["matches"]}
+    assert {"browser_list_tabs", "browser_control"} <= names
+    assert "desktop" in result.data["activated_categories"]
+    assert "browser_control" in routing.visible_names()

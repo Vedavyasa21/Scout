@@ -158,7 +158,10 @@ def register(registry: ToolRegistry) -> None:
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string"},
-                    "path": {"type": "string", "description": "Optional file path inside the repo."},
+                    "path": {
+                        "type": "string",
+                        "description": "Optional file path inside the repo.",
+                    },
                     "staged": {"type": "boolean", "description": "Diff the staged changes."},
                 },
                 "additionalProperties": False,
@@ -176,7 +179,10 @@ def register(registry: ToolRegistry) -> None:
                 "type": "object",
                 "properties": {
                     "repo": {"type": "string"},
-                    "path": {"type": "string", "description": "Optional file path inside the repo."},
+                    "path": {
+                        "type": "string",
+                        "description": "Optional file path inside the repo.",
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,

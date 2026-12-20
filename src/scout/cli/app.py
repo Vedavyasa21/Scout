@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import platform
 import sys
 import time
+from pathlib import Path
 
 import typer
 from rich.table import Table
@@ -37,7 +40,7 @@ from scout.security.audit import AuditLedger
 from scout.security.policy import AllowAllApprover
 from scout.tools import build_registry
 from scout.voice import VoiceError, record_wav
-from scout.voice.service import speak_reply, transcribe_recording
+from scout.voice.service import speak_reply, stop_speaking, transcribe_recording
 
 app = typer.Typer(
     name="scout",
@@ -176,7 +179,7 @@ def ask(
         on_tool_start=render_tool_start,
         on_tool_result=render_tool_result,
     )
-    agent, _provider = _build_agent(settings, hooks)
+    agent, provider = _build_agent(settings, hooks)
 
     streamer = StreamRenderer(console)
     try:
@@ -264,8 +267,7 @@ def status() -> None:
     table.add_row("model", settings.model)
     table.add_row(
         "offline fallback",
-        f"{settings.fallback_provider} "
-        f"({settings.ollama_model or 'first installed model'})"
+        f"{settings.fallback_provider} ({settings.ollama_model or 'first installed model'})"
         if settings.fallback_provider
         else "[dim]disabled[/dim]",
     )
@@ -300,6 +302,99 @@ def status() -> None:
     table.add_row("python", platform.python_version())
     table.add_row("platform", f"{platform.system()} {platform.release()}")
     console.print(table)
+
+
+@app.command(name="wake-setup")
+def wake_setup() -> None:
+    """Download the small offline speech model used for wake phrases (about 40 MB, once)."""
+    from scout.voice.vosk_wake import download_model
+
+    def progress(done: int, total: int) -> None:
+        if total:
+            console.print(f"\r{done * 100 // total}%", end="")
+
+    path = download_model(progress=progress)
+    console.print(f"\nWake model ready: {path}")
+
+
+@app.command(name="wake-test")
+def wake_test(
+    seconds: int = typer.Option(20, min=5, max=120),
+    list_devices: bool = typer.Option(False, "--list", help="List microphones and exit."),
+) -> None:
+    """Listen for the wake phrases and print what the engine hears (for troubleshooting)."""
+    import time
+
+    if list_devices:
+        import sounddevice as sd
+
+        for index, dev in enumerate(sd.query_devices()):
+            if dev["max_input_channels"] > 0:
+                console.print(f"{index}: {dev['name']}")
+        console.print("Set SCOUT_MIC_DEVICE to an index or part of a name.")
+        return
+
+    from scout.voice.sapi_wake import SapiWakeDetector
+    from scout.voice.vosk_wake import VoskWakeDetector
+
+    settings = _load(prompt_for_key=False)
+    words = tuple(settings.wake_words)
+    show = lambda line: line and console.print(f"[dim]engine: {line}[/dim]")  # noqa: E731
+    on_wake = lambda phrase, *_: console.print(f"[green]WAKE:[/green] {phrase}")  # noqa: E731
+    from scout.voice import mic_device
+
+    detector = VoskWakeDetector(
+        on_wake,
+        words,
+        min_confidence=min(settings.wake_min_confidence, 0.7),
+        on_line=show,
+        device=mic_device(settings.mic_device),
+    )
+    if detector.available():
+        console.print("Engine: Vosk (offline)")
+    elif SapiWakeDetector.available():
+        console.print("Engine: Windows speech (run `scout wake-setup` for the better engine)")
+        detector = SapiWakeDetector(
+            on_wake, words, min_confidence=settings.wake_min_confidence, on_line=show
+        )
+    else:
+        _fail("No wake engine available. Run `scout wake-setup`.")
+    console.print(f"Say one of: {', '.join(words)}  (listening {seconds}s)")
+    detector.start()
+    time.sleep(seconds)
+    detector.stop()
+
+
+@app.command()
+def autostart(
+    action: str = typer.Argument("status", help="on, off or status"),
+) -> None:
+    """Start Scout's overlay and wake word at Windows sign-in (current user only)."""
+    if sys.platform != "win32":
+        _fail("autostart is only available on Windows.")
+    import winreg
+
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    # At sign-in the working directory is not this folder, so the project's .env
+    # (keys, wake words) would be missed without naming it.
+    command = (
+        f'"{pythonw if pythonw.exists() else sys.executable}" -m scout overlay'
+        f' --project-dir "{Path.cwd()}"'
+    )
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_ALL_ACCESS) as key:
+        if action == "on":
+            winreg.SetValueEx(key, "Scout", 0, winreg.REG_SZ, command)
+            console.print("Scout will start at sign-in. Say a wake phrase or press Ctrl+Alt+S.")
+        elif action == "off":
+            with contextlib.suppress(FileNotFoundError):
+                winreg.DeleteValue(key, "Scout")
+            console.print("Scout will no longer start at sign-in.")
+        else:
+            try:
+                console.print(f"On: {winreg.QueryValueEx(key, 'Scout')[0]}")
+            except FileNotFoundError:
+                console.print("Off")
 
 
 @app.command()
@@ -355,14 +450,11 @@ def show_config() -> None:
         "ollama url": settings.ollama_url,
         "ollama model": settings.ollama_model or "auto (first installed)",
         "category routing": "enabled" if settings.category_routing else "disabled",
-        "memory": str(settings.resolved_memory_file)
-        if settings.memory_enabled
-        else "disabled",
-        "skills dir": str(settings.resolved_skills_dir)
-        if settings.skills_enabled
-        else "disabled",
+        "memory": str(settings.resolved_memory_file) if settings.memory_enabled else "disabled",
+        "skills dir": str(settings.resolved_skills_dir) if settings.skills_enabled else "disabled",
         "workspace bridge": "configured" if settings.google_script_url.strip() else "missing",
         "spoken replies": "enabled" if settings.speak_replies else "disabled",
+        "speech voice": settings.speech_voice or "system default",
         "voice api": settings.voice_api_url or "not configured (Gemini + OS voice)",
         "voice api voice": settings.voice_api_voice or "provider default",
         "voice api key": "configured" if settings.voice_api_key.strip() else "none",
@@ -382,8 +474,7 @@ def show_config() -> None:
         "denied tools": ", ".join(settings.denied_tools) or "none",
         "auto-approved tools": ", ".join(settings.auto_approve_tools) or "none",
         "egress allowlist": ", ".join(settings.egress_allowlist) or "any http(s) host",
-        "shell allowlist": ", ".join(settings.shell_allowed_commands)
-        or "built-in developer set",
+        "shell allowlist": ", ".join(settings.shell_allowed_commands) or "built-in developer set",
         "shell timeout (s)": str(settings.shell_timeout),
         "image model": settings.image_model,
         "workspaces": "\n".join(str(w) for w in settings.workspaces),
@@ -417,10 +508,12 @@ def voice() -> None:
     agent, provider = _build_agent(settings, hooks)
 
     console.print(
-        "[bold cyan]Voice mode[/bold cyan] [dim]· speak after the prompt · say 'exit' to stop[/dim]"
+        "[bold cyan]Voice mode[/bold cyan] [dim]· speak after the prompt · say 'exit' to stop · say 'mute voice' or 'voiceover on' to toggle spoken replies[/dim]"
     )
     history: list[Turn] = []
+    speak_enabled = settings.speak_replies
     while True:
+        stop_speaking()
         console.print("[dim]listening…[/dim]")
         try:
             recording = record_wav(
@@ -442,8 +535,20 @@ def voice() -> None:
             render_error(str(exc))
             continue
         console.print(f"[bold cyan]you[/bold cyan] [dim]›[/dim] {text}")
-        if text.strip().lower().rstrip(".!?") in {"exit", "quit", "stop listening", "goodbye"}:
+        spoken_cmd = text.strip().lower().rstrip(".!?")
+        if spoken_cmd in {"exit", "quit", "stop listening", "goodbye"}:
             break
+        if spoken_cmd in {"mute voice", "voiceover off", "stop speaking", "quiet mode"}:
+            speak_enabled = False
+            console.print("[dim]voiceover muted[/dim]")
+            continue
+        if spoken_cmd in {"voiceover on", "unmute voice", "speak replies"}:
+            speak_enabled = True
+            console.print("[green]voiceover enabled[/green]")
+            _speak_if_enabled(
+                settings.model_copy(update={"speak_replies": True}), "Voiceover is on."
+            )
+            continue
 
         streamer = StreamRenderer(console)
         try:
@@ -467,7 +572,8 @@ def voice() -> None:
                 model_ms=result.model_ms,
                 tools=result.succeeded_tools,
             )
-        _speak_if_enabled(settings, result.text)
+        if speak_enabled:
+            _speak_if_enabled(settings.model_copy(update={"speak_replies": True}), result.text)
 
 
 @app.command()
@@ -478,8 +584,13 @@ def overlay(
     companion: bool = typer.Option(
         True, "--companion/--no-companion", help="Show the Scout character on the desktop."
     ),
+    project_dir: str | None = typer.Option(
+        None, "--project-dir", help="Folder whose .env to use (set by `scout autostart on`)."
+    ),
 ) -> None:
     """Show the floating Scout icon (click to talk, right-click for menu)."""
+    if project_dir and Path(project_dir).is_dir():
+        os.chdir(project_dir)
     settings = _load()
     from scout.desktop.overlay import run_overlay
 
@@ -593,9 +704,7 @@ def remember(
     from scout.memory import MemoryStore
 
     try:
-        saved = MemoryStore(settings.resolved_memory_file).remember(
-            text, kind=kind, tags=tags
-        )
+        saved = MemoryStore(settings.resolved_memory_file).remember(text, kind=kind, tags=tags)
     except Exception as exc:
         _fail(str(exc))
     verb = "Updated" if saved["duplicate"] else "Saved"
@@ -712,7 +821,7 @@ def interactive() -> None:
         on_tool_start=render_tool_start,
         on_tool_result=render_tool_result,
     )
-    agent, _provider = _build_agent(settings, hooks)
+    agent, provider = _build_agent(settings, hooks)
     registry = agent.registry
 
     console.print()
@@ -720,6 +829,7 @@ def interactive() -> None:
     console.print("[dim]Type /help for commands, /exit to quit.[/dim]\n")
 
     history: list[Turn] = []
+    speak_enabled = settings.speak_replies
     while True:
         try:
             message = console.input("[bold cyan]you[/bold cyan] [dim]›[/dim] ").strip()
@@ -756,13 +866,47 @@ def interactive() -> None:
         if message.startswith("/"):
             command = message.lower()
             if command in {"/exit", "/quit"}:
+                stop_speaking()
                 break
             if command == "/help":
                 console.print(
-                    "[dim]/enable  start hands-free assistant mode · /overlay  activate floating icon · /tools  list tools · /clear  clear conversation · /exit  quit[/dim]"
+                    "[dim]/voice  speak a request · /speak  toggle voiceover · /stop  stop speaking · "
+                    "/enable  hands-free overlay · /overlay  floating icon · /tools  list tools · "
+                    "/clear  clear conversation · /exit  quit[/dim]"
                 )
                 continue
-            if command == "/overlay":
+            if command == "/speak":
+                speak_enabled = not speak_enabled
+                if not speak_enabled:
+                    stop_speaking()
+                state = "[green]on[/green]" if speak_enabled else "[dim]off[/dim]"
+                console.print(f"voiceover: {state}")
+                continue
+            if command == "/stop":
+                stop_speaking()
+                console.print("[dim]stopped speaking[/dim]")
+                continue
+            if command == "/voice":
+                stop_speaking()
+                console.print("[dim]listening…[/dim]")
+                try:
+                    recording = record_wav(
+                        max_seconds=settings.voice_max_seconds,
+                        silence_seconds=settings.voice_silence_seconds,
+                    )
+                except VoiceError as exc:
+                    render_error(str(exc))
+                    continue
+                if recording is None:
+                    console.print("[yellow]heard nothing[/yellow]")
+                    continue
+                try:
+                    message = transcribe_recording(settings, provider, recording)
+                except ProviderError as exc:
+                    render_error(str(exc))
+                    continue
+                console.print(f"[bold cyan]you (voice)[/bold cyan] [dim]›[/dim] {message}")
+            elif command == "/overlay":
                 import subprocess
 
                 subprocess.Popen(
@@ -772,15 +916,16 @@ def interactive() -> None:
                 )
                 console.print("[green]✓ Scout floating icon activated on your screen.[/green]")
                 continue
-            if command == "/tools":
+            elif command == "/tools":
                 render_tools_table(registry.all())
                 continue
-            if command == "/clear":
+            elif command == "/clear":
                 history = []
                 console.print("[dim]conversation cleared[/dim]")
                 continue
-            console.print(f"[yellow]unknown command:[/yellow] {message} (try /help)")
-            continue
+            else:
+                console.print(f"[yellow]unknown command:[/yellow] {message} (try /help)")
+                continue
 
         streamer = StreamRenderer(console)
         try:
@@ -805,6 +950,8 @@ def interactive() -> None:
                 model_ms=result.model_ms,
                 tools=result.succeeded_tools,
             )
+        if speak_enabled:
+            _speak_if_enabled(settings.model_copy(update={"speak_replies": True}), result.text)
 
 
 def _configure_stdio() -> None:
@@ -822,6 +969,9 @@ def _configure_stdio() -> None:
 def main() -> None:
     """Console-script entry point."""
     _configure_stdio()
+    from scout.tools.desktop import prewarm_app_index
+
+    prewarm_app_index()  # background: makes the first "open X" instant
     try:
         app()
     except ConfigurationError as exc:  # defensive: surfaces instead of a traceback

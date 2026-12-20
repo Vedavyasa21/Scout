@@ -11,8 +11,34 @@ from typing import Any
 
 import psutil
 
-from scout.security import PathAccessError, ensure_existing_directory
+from scout.security import PathAccessError, ensure_existing_directory, ensure_existing_file
 from scout.tools.base import PermissionLevel, Tool, ToolContext, ToolRegistry, ToolResult
+
+# Extensions refused by open_file so it only opens documents/media, never scripts.
+_BLOCKED_FILE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".com",
+        ".pif",
+        ".scr",
+        ".msi",
+        ".msp",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".reg",
+        ".lnk",
+    }
+)
 
 # Common install locations used when an executable is not on PATH.
 _WINDOWS_FALLBACKS: dict[str, tuple[str, ...]] = {
@@ -24,6 +50,13 @@ _WINDOWS_FALLBACKS: dict[str, tuple[str, ...]] = {
     "control": (r"{system32}\control.exe",),
     "cmd": (r"{system32}\cmd.exe",),
     "powershell": (r"{system32}\WindowsPowerShell\v1.0\powershell.exe",),
+    "pwsh": (r"{programfiles}\PowerShell\7\pwsh.exe",),
+    "wt": (r"{localappdata}\Microsoft\WindowsApps\wt.exe",),
+    "snippingtool": (r"{system32}\SnippingTool.exe",),
+    "code": (
+        r"{localappdata}\Programs\Microsoft VS Code\Code.exe",
+        r"{programfiles}\Microsoft VS Code\Code.exe",
+    ),
     "msedge": (
         r"{programfiles_x86}\Microsoft\Edge\Application\msedge.exe",
         r"{programfiles}\Microsoft\Edge\Application\msedge.exe",
@@ -44,6 +77,25 @@ _WINDOWS_FALLBACKS: dict[str, tuple[str, ...]] = {
 }
 
 _BROWSER_NAMES = {"msedge", "edge", "chrome", "firefox", "brave", "opera", "vivaldi"}
+
+_APP_ALIASES: dict[str, str] = {
+    "calculator": "calc",
+    "windows calculator": "calc",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "google chrome": "chrome",
+    "vs code": "code",
+    "vscode": "code",
+    "visual studio code": "code",
+    "windows terminal": "wt",
+    "terminal": "wt",
+    "paint": "mspaint",
+    "ms paint": "mspaint",
+    "task manager": "taskmgr",
+    "file explorer": "explorer",
+    "files": "explorer",
+    "command prompt": "cmd",
+}
 
 
 class AppNotAllowedError(PermissionError):
@@ -90,12 +142,8 @@ def resolve_application(app: str, allowlist: list[str]) -> Path:
             "system32": str(windows_root / "System32"),
             "windows": str(windows_root),
             "programfiles": os.environ.get("PROGRAMFILES", r"C:\Program Files"),
-            "programfiles_x86": os.environ.get(
-                "PROGRAMFILES(X86)", r"C:\Program Files (x86)"
-            ),
-            "localappdata": os.environ.get(
-                "LOCALAPPDATA", str(Path.home() / "AppData" / "Local")
-            ),
+            "programfiles_x86": os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            "localappdata": os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")),
         }
         for template in _WINDOWS_FALLBACKS.get(_normalise(entry), ()):
             path = Path(template.format(**variables))
@@ -122,13 +170,16 @@ def _start_detached(path: Path) -> None:
 
 def launch_application(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     app = args["application"]
+    lookup = _APP_ALIASES.get(_normalise(app), app)
     try:
-        path = resolve_application(app, ctx.settings.allowed_apps)
+        path = resolve_application(lookup, ctx.settings.allowed_apps)
         _start_detached(path)
     except AppNotAllowedError as exc:
         message = str(exc)
         if _normalise(app) in _BROWSER_NAMES:
             message += " To open a website, call open_url with the full URL instead."
+        else:
+            message += " Use launch_app(name=...) for other installed Windows or Store apps."
         return ToolResult(ok=False, error=message)
     except AppNotFoundError as exc:
         return ToolResult(ok=False, error=str(exc))
@@ -197,10 +248,29 @@ def list_running_applications(_args: dict[str, Any], _ctx: ToolContext) -> ToolR
     )
 
 
+def _open_with_default_app(path: Path) -> None:
+    """Open a file or folder with the OS default handler without a shell."""
+    if sys.platform == "win32":
+        os.startfile(str(path))  # noqa: S606 - validated workspace path only
+        return
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    resolved = shutil.which(opener)
+    if resolved is None:
+        raise OSError(f"System opener '{opener}' is not available.")
+    subprocess.Popen(  # noqa: S603 - argument array, validated path, no shell
+        [resolved, str(path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        shell=False,
+    )
+
+
 def open_folder(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     try:
         folder = ensure_existing_directory(args["path"], list(ctx.workspaces))
-        _start_detached(folder)
+        _open_with_default_app(folder)
     except PathAccessError as exc:
         return ToolResult(ok=False, error=str(exc))
     except (FileNotFoundError, NotADirectoryError) as exc:
@@ -214,14 +284,77 @@ def open_folder(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     )
 
 
+def open_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """Open a document, image or media file inside a workspace with its default app."""
+    try:
+        file_path = ensure_existing_file(args["path"], list(ctx.workspaces))
+    except PathAccessError as exc:
+        return ToolResult(ok=False, error=str(exc))
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        return ToolResult(ok=False, error=str(exc))
+
+    suffix = file_path.suffix.lower()
+    if suffix in _BLOCKED_FILE_EXTENSIONS:
+        return ToolResult(
+            ok=False,
+            error=(
+                f"Refused to open '{file_path.name}': executable and script files "
+                f"({suffix}) cannot be opened directly with open_file."
+            ),
+        )
+
+    try:
+        _open_with_default_app(file_path)
+    except OSError as exc:
+        return ToolResult(ok=False, error=f"Could not open file: {exc}")
+
+    return ToolResult(
+        ok=True,
+        data={"path": str(file_path), "opened": True},
+    )
+
+
+def list_installed_apps(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    """List installed applications from the allowlist, Start Menu and Store apps."""
+    query = str(args.get("query") or "").strip().lower()
+    limit = int(args.get("limit") or 60)
+    seen: dict[str, dict[str, str]] = {}
+
+    for entry in ctx.settings.allowed_apps:
+        name = _normalise(entry)
+        if query and query not in name:
+            continue
+        seen.setdefault(name, {"name": entry, "source": "allowlist"})
+
+    from scout.tools.desktop import discover_installed_apps
+
+    for item in discover_installed_apps(query=query, limit=limit * 2):
+        key = item["name"].strip().lower()
+        if key not in seen:
+            seen[key] = item
+
+    apps = sorted(seen.values(), key=lambda row: row["name"].lower())
+    truncated = len(apps) > limit
+    return ToolResult(
+        ok=True,
+        data={
+            "apps": apps[:limit],
+            "count": len(apps[:limit]),
+            "total_found": len(apps),
+            "truncated": truncated,
+        },
+    )
+
+
 def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="launch_application",
             description=(
-                "Launch a local application that appears on Scout's allowlist, for "
-                "example 'notepad', 'calc' or 'code'. Do not use this for websites: "
-                "call open_url with the URL instead."
+                "Launch a built-in allowlisted app ('notepad', 'calc', 'code', 'chrome', "
+                "'msedge', etc.). For ANY other installed desktop or Store app (Spotify, "
+                "Discord, Word, WhatsApp, Steam, etc.), use launch_app instead. For "
+                "websites, use open_url."
             ),
             parameters={
                 "type": "object",
@@ -285,6 +418,58 @@ def register(registry: ToolRegistry) -> None:
             },
             permission=PermissionLevel.LOW_RISK,
             handler=open_folder,
+            tags=("applications",),
+        )
+    )
+    registry.register(
+        Tool(
+            name="open_file",
+            description=(
+                "Open a document, image, PDF or media file inside an approved workspace "
+                "using its default application. Refuses executables and scripts."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path to open. Must be inside an approved workspace.",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            permission=PermissionLevel.LOW_RISK,
+            handler=open_file,
+            tags=("applications",),
+        )
+    )
+    registry.register(
+        Tool(
+            name="list_installed_apps",
+            description=(
+                "List installed applications on this computer (Start Menu shortcuts, "
+                "Windows Store apps, and allowlisted tools), optionally filtered by name."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "maxLength": 80,
+                        "description": "Optional name filter, e.g. 'office' or 'chrome'.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120,
+                        "description": "Maximum entries to return (default 60).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            permission=PermissionLevel.READ,
+            handler=list_installed_apps,
             tags=("applications",),
         )
     )

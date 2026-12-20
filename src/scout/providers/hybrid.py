@@ -160,7 +160,20 @@ class HybridProvider(ModelProvider):
             yield chunk
 
     def transcribe_audio(self, data: bytes, *, mime_type: str = "audio/wav") -> str:
-        return self.primary.transcribe_audio(data, mime_type=mime_type)
+        from scout.providers.groq import NoSpeechError
+
+        try:
+            return self.primary.transcribe_audio(data, mime_type=mime_type)
+        except NoSpeechError:
+            raise  # the engine worked; there was nothing to hear
+        except ProviderError as exc:
+            if self.fallback is None:
+                raise
+            logger.warning("transcription failed over to %s: %s", self.fallback.name, exc)
+            try:
+                return self.fallback.transcribe_audio(data, mime_type=mime_type)
+            except ProviderError:
+                raise exc from None  # the first failure is the useful one
 
     def verify(self) -> str:
         return self.primary.verify()
