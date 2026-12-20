@@ -92,6 +92,7 @@ from scout.voice import (
     encode_wav,
     is_goodbye,
     is_hallucination,
+    is_power_off,
     is_stop,
     mic_device,
     record_wav,
@@ -105,7 +106,7 @@ from scout.voice.service import (
 )
 
 # Conversation mode: back to wake-word only after this long with nothing to do.
-CONVERSATION_IDLE_MS = 60_000
+CONVERSATION_IDLE_MS = 30_000
 # Ignore speech this soon after Scout stops talking: it is its own echo.
 ECHO_GUARD_SECONDS = 1.5
 # Tasks said while Scout is busy wait in order, up to this many.
@@ -277,6 +278,8 @@ class ScoutOverlayWindow(QWidget):
         self.view_mode = "compact"  # compact, expanded, drawer (expanded with the input focused)
         self.state = "idle"  # idle, listening, thinking, acting, success, error, cancelled
         self.active_tool = ""
+        # The on/off switch. Kept on disk, so "off" survives restarts and sign-ins.
+        self.listening_on = not self._off_file().exists()
         self.history: list[Turn] = []
         self._drag_pos = QPoint()
         self._dragged = False
@@ -308,6 +311,7 @@ class ScoutOverlayWindow(QWidget):
             approver=self.approver,
         )
         self.agent.system_prompt += VOICE_NOTE
+        self.agent.open_microphone = True
         self.sig_agent_chunk.connect(self._on_agent_chunk, Qt.ConnectionType.QueuedConnection)
         self.sig_ui_state.connect(self._set_state, Qt.ConnectionType.QueuedConnection)
         self.sig_step.connect(
@@ -340,6 +344,7 @@ class ScoutOverlayWindow(QWidget):
                 self.companion.stop_requested.connect(self.emergency_stop)
                 self.companion.type_requested.connect(self._open_type_drawer)
                 self.companion.voiceover_toggled.connect(self.toggle_speak_replies)
+                self.companion.off_requested.connect(lambda: self.set_listening(False))
 
         # Returns transient success/error states to rest without disturbing a new run.
         self._settle_timer = QTimer(self)
@@ -393,7 +398,8 @@ class ScoutOverlayWindow(QWidget):
                     device=mic_device(self.settings.mic_device),
                     silence_seconds=self.settings.voice_silence_seconds,
                 )
-                self.wake_listener.start()
+                if self.listening_on:
+                    self.wake_listener.start()
         # Say plainly whether the wake phrase can work; recheck once the mic has opened.
         self._report_wake_status()
         self._wake_status_timer = QTimer(self)
@@ -440,6 +446,7 @@ class ScoutOverlayWindow(QWidget):
         self.pill = ScoutPill(self.card)
         self.pill.stop_clicked.connect(self.emergency_stop)
         self.pill.hide_clicked.connect(self.dismiss)
+        self.pill.off_clicked.connect(lambda: self.set_listening(False))
         self.status_lbl = self.pill.status_lbl
         card_layout.addWidget(self.pill)
 
@@ -450,6 +457,7 @@ class ScoutOverlayWindow(QWidget):
         self.panel.mic_clicked.connect(self.start_voice)
         self.panel.stop_clicked.connect(self.emergency_stop)
         self.panel.hide_clicked.connect(self.dismiss)
+        self.panel.off_clicked.connect(lambda: self.set_listening(False))
         self.panel.voice_toggled.connect(self.toggle_speak_replies)
         self.panel.read_requested.connect(self._speak_text)
         self.panel.content_changed.connect(self._fit)
@@ -506,6 +514,40 @@ class ScoutOverlayWindow(QWidget):
         self.hide()
         if self.companion is not None:
             self.companion.hide()
+
+    def _off_file(self) -> Path:
+        return self.settings.data_dir / "listening.off"
+
+    def set_listening(self, on: bool) -> None:
+        """The on/off switch. Off stops the current task, hides Scout and frees the mic."""
+        self.listening_on = on
+        with contextlib.suppress(OSError):
+            if on:
+                self._off_file().unlink(missing_ok=True)
+            else:
+                self._off_file().touch()
+        if not on:
+            self.emergency_stop()
+            self.dismiss()
+        if self.wake_listener is not None:
+            (self.wake_listener.start if on else self.wake_listener.stop)()
+        self._report_wake_status()
+        tray = getattr(self, "tray", None)
+        if tray is not None and not on:
+            tray.showMessage(
+                "Scout is off",
+                "The microphone is off. Click this icon or press Ctrl+Alt+S to turn Scout on.",
+            )
+
+    def _handle_close_command(self, text: str) -> bool:
+        """ "Turn off" and "close" are for Scout itself, never a task for the model."""
+        if is_power_off(text):
+            self.set_listening(False)
+        elif is_goodbye(text):
+            self.dismiss()
+        else:
+            return False
+        return True
 
     def _toggle_companion(self) -> None:
         if self.companion is None:
@@ -605,6 +647,8 @@ class ScoutOverlayWindow(QWidget):
 
     def start_voice(self) -> None:
         """Start microphone recording and pass to agent (interrupts active speech)."""
+        if not self.listening_on:  # only a click or the hotkey gets here while off
+            self.set_listening(True)
         if self.wake_listener and self.wake_listener.continuous:
             # One always-open mic: no recorder to switch on and off per request.
             if self.state == "speaking":
@@ -633,9 +677,17 @@ class ScoutOverlayWindow(QWidget):
 
     def _report_wake_status(self) -> None:
         listener = self.wake_listener
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(self, "_tray_icon"):
+            off_look = QIcon(self._tray_icon.pixmap(32, 32, QIcon.Mode.Disabled))
+            tray.setIcon(self._tray_icon if self.listening_on else off_look)
+        if not self.listening_on:
+            logger.info("Scout is off; the microphone is closed")
+            if tray is not None:
+                tray.setToolTip("Scout is off · click to turn on")
+            return
         status = listener.status if listener else "Wake word off · hotkey Ctrl+Alt+S"
         logger.info("%s", status)
-        tray = getattr(self, "tray", None)
         if tray is not None:
             tray.setToolTip(f"Scout · {status}")
         if listener is not None and not listener.available and not self._wake_warned:
@@ -697,8 +749,7 @@ class ScoutOverlayWindow(QWidget):
         if not self._conversation:
             return
         busy = self.worker.isRunning()
-        if is_goodbye(text):
-            self._end_conversation()
+        if self._handle_close_command(text):
             return
         if is_stop(text):
             self._task_queue.clear()
@@ -800,6 +851,8 @@ class ScoutOverlayWindow(QWidget):
 
     def _start_agent_request(self, text: str) -> None:
         if self.worker.isRunning():
+            return
+        if self._handle_close_command(text):  # typed, or said without an open conversation
             return
         # A new request outranks any sentence still being spoken.
         self._speech_epoch += 1
@@ -1017,7 +1070,10 @@ class ScoutOverlayWindow(QWidget):
 
         # Update status labels
         title, hint = {
-            "listening": ("Listening", "Say a task, or “goodbye”" if conversation else "Go ahead"),
+            "listening": (
+                "Listening",
+                "Say a task, or “go to sleep”" if conversation else "Go ahead",
+            ),
             "thinking": ("Thinking", ""),
             "acting": (detail or "Working", ""),
             "speaking": ("Speaking", ""),
@@ -1029,7 +1085,7 @@ class ScoutOverlayWindow(QWidget):
         if queued and state in ("thinking", "acting", "speaking"):
             hint = f"{queued} more waiting"
         elif conversation and not hint:
-            hint = "Still listening. Say the next task any time"
+            hint = "Ready for the next task"
         if state == "acting" and len(title) > 34:
             title = title[:33] + "…"
         self.pill.set_state(state, title)
@@ -1061,6 +1117,8 @@ class ScoutOverlayWindow(QWidget):
             pass
         self.set_view_mode("compact")
         self.move(x, y)
+        if not self.listening_on:
+            return  # switched off earlier: only the tray icon
         self.show()
         if self.companion is not None:
             self.companion.show()
@@ -1106,6 +1164,11 @@ class ScoutOverlayWindow(QWidget):
             f"QMenu::item:selected {{ background: {RAISED}; }}"
             f"QMenu::separator {{ height: 1px; background: {LINE}; margin: 5px 8px; }}"
         )
+        power = menu.addAction("Scout is on")
+        power.setCheckable(True)
+        power.setChecked(self.listening_on)
+        power.triggered.connect(self.set_listening)
+        menu.addSeparator()
         menu.addAction("Talk to Scout", self.wake_and_listen)
         menu.addAction("Type a request", self._open_type_drawer)
         menu.addAction("Stop the current task", self.emergency_stop)
@@ -1119,6 +1182,7 @@ class ScoutOverlayWindow(QWidget):
         menu.addAction("Quit Scout", self.close)
         # A menu built once must still show the current setting.
         menu.aboutToShow.connect(lambda: speak.setChecked(bool(self.settings.speak_replies)))
+        menu.aboutToShow.connect(lambda: power.setChecked(self.listening_on))
         return menu
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
@@ -1130,6 +1194,7 @@ class ScoutOverlayWindow(QWidget):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         icon = QIcon(str(ICO_PATH)) if ICO_PATH.exists() else self.windowIcon()
+        self._tray_icon = icon
         self.tray = QSystemTrayIcon(icon, self)
         self.tray.setToolTip("Scout")
         self._tray_menu = self._build_menu()

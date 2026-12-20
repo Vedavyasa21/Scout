@@ -112,6 +112,7 @@ class Agent:
             settings, approver, memory=self.memory, skills=self.skills
         )
         self.hooks = hooks or AgentHooks()
+        self.open_microphone = False  # the overlay sets it: requests may be overheard speech
         self.session_id = uuid.uuid4().hex[:12]
         self.system_prompt = system_prompt or build_system_prompt(
             settings,
@@ -185,6 +186,7 @@ class Agent:
             task_id=task_id,
             plan=plan,
             routing=routing,
+            heard=message if self.open_microphone else "",
         )
         last_plan_revision = 0
         memory_note = ""

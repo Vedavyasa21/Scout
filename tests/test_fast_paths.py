@@ -286,3 +286,51 @@ def test_wake_engine_reopens_a_dead_microphone(monkeypatch) -> None:
     monkeypatch.setattr(detector, "_listen", listen)
     detector._run()
     assert len(opened) == 3
+
+
+def test_close_commands_leave_real_tasks_alone() -> None:
+    from scout.voice import is_goodbye, is_hallucination
+
+    for text in ("Go to sleep mode.", "sleep", "Close Scout", "Hide the panel", "You can go to sleep now", "Bye"):  # fmt: skip
+        assert is_goodbye(text) and not is_hallucination(text), text
+    for text in ("close Notepad", "close the window", "put the laptop to sleep", "close it", "Exit Chrome"):  # fmt: skip
+        assert not is_goodbye(text), text
+
+
+def test_overheard_speech_cannot_open_a_website(settings, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from scout.tools import ToolContext, build_registry
+
+    registry = build_registry()
+    registry.policy.configure(full_access=True)
+    opened: list[str] = []
+    monkeypatch.setattr(
+        desktop.webbrowser, "open", lambda url, *_a, **_k: opened.append(url) or True
+    )
+    base = ToolContext.from_settings(settings.model_copy(update={"full_access": True}))
+
+    def call(heard: str) -> bool:
+        arguments = {"url": "https://www.youtube.com"}
+        return registry.execute("open_url", arguments, replace(base, heard=heard)).ok
+
+    for heard in ("Now, where's your video?", "You can play the video.", "Give it a pleasure."):
+        assert not call(heard), heard
+    assert opened == []
+    for heard in ("Open YouTube", "can you play some jazz", "show me cat videos", ""):
+        assert call(heard), heard
+
+
+def test_turn_off_is_for_scout_only() -> None:
+    from scout.voice import is_goodbye, is_power_off
+
+    for text in ("turn off Scout", "Turn yourself off.", "Stop listening", "power off", "switch scout off"):  # fmt: skip
+        assert is_power_off(text) and not is_goodbye(text), text
+    for text in ("turn off the lights", "turn off Bluetooth", "shut down the laptop", "turn the volume down"):  # fmt: skip
+        assert not is_power_off(text), text
+
+
+def test_every_default_wake_phrase_has_two_words() -> None:
+    from scout.config import DEFAULT_WAKE_WORDS
+
+    assert all(len(phrase.split()) >= 2 for phrase in DEFAULT_WAKE_WORDS)

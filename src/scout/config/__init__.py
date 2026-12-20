@@ -15,10 +15,8 @@ from platformdirs import user_config_path, user_data_path, user_log_path
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-DEFAULT_WAKE_WORDS = (
-    "hey scout", "scout", "hey scott", "hey claude",
-    "hey malvi", "malvi", "mulvey", "hey mulvey",
-)  # fmt: skip
+# Always "hey ...": single words such as "mulvey" kept firing on ordinary speech.
+DEFAULT_WAKE_WORDS = ("hey scout", "hey scott", "hey claude", "hey malvi", "hey mulvey")
 
 APP_NAME = "scout"
 

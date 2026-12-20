@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import re
 import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
@@ -72,6 +73,8 @@ class ToolContext:
     routing: CategoryRouting | None = None
     memory: MemoryStore | None = None
     skills: SkillRegistry | None = None
+    # What was said, when it came from an open microphone; "" for trusted input.
+    heard: str = ""
 
     @classmethod
     def from_settings(
@@ -93,6 +96,24 @@ class ToolContext:
             memory=memory,
             skills=skills,
         )
+
+
+_PAGE_OPENERS = frozenset({"open_url", "search_web", "play_youtube", "page_open"})
+_ASKS_FOR_PAGE = re.compile(
+    r"\b(?:open|launch|start|play|put on|watch|listen|hear|show|see|look up|search|google|find"
+    r"|browse|visit|go to|take me|navigate|book|buy|order|download|read|log ?in|sign in"
+    r"|web ?sites?|web ?pages?|browser|chrome|edge|you ?tube|gmail|https?)\b|\w\.(?:com|org|net|in|io)\b",
+    re.IGNORECASE,
+)
+# "You can play the video." is someone talking, not a request.
+_STATEMENT = re.compile(
+    r"^\W*(?:(?:ah|oh|so|and|now|well|yeah|no)\b\W*)*(?:you|he|she|they|we)\b", re.IGNORECASE
+)
+
+
+def asks_for_page(heard: str) -> bool:
+    """Whether spoken words ask to be shown a website or video."""
+    return bool(_ASKS_FOR_PAGE.search(heard)) and not _STATEMENT.match(heard)
 
 
 @dataclass
@@ -310,6 +331,13 @@ class ToolRegistry:
             validated = validate_arguments(tool.parameters, arguments)
         except ToolError as exc:
             return ToolResult(ok=False, error=str(exc))
+
+        if name in _PAGE_OPENERS and context.heard and not asks_for_page(context.heard):
+            return ToolResult(
+                ok=False,
+                error="Not opened: the user did not ask for a website or video. Answer in text "
+                "(web_search finds facts), or tell them to say 'open ...' or 'play ...'.",
+            )
 
         audit = context.audit
         full_access = getattr(context.settings, "full_access", False)

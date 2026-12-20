@@ -192,6 +192,7 @@ class ScoutCharacterWidget(QWidget):
     stop_requested = pyqtSignal()
     type_requested = pyqtSignal()
     voiceover_toggled = pyqtSignal()
+    off_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1274,6 +1275,8 @@ class ScoutCharacterWidget(QWidget):
         hide = menu.addAction("🙈 Hide Scout")
         hide.triggered.connect(lambda: self.window().hide())
         menu.addSeparator()
+        off_action = menu.addAction("⏻ Turn Scout Off")
+        off_action.triggered.connect(self.off_requested.emit)
         quit_action = menu.addAction("✕ Quit Scout")
         quit_action.triggered.connect(self.quit_requested.emit)
         menu.exec(event.globalPos())
@@ -1287,6 +1290,7 @@ class ScoutCompanionWindow(QWidget):
     stop_requested = pyqtSignal()
     type_requested = pyqtSignal()
     voiceover_toggled = pyqtSignal()
+    off_requested = pyqtSignal()
 
     def __init__(self, data_dir: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1307,6 +1311,7 @@ class ScoutCompanionWindow(QWidget):
         self.character.stop_requested.connect(self.stop_requested.emit)
         self.character.type_requested.connect(self.type_requested.emit)
         self.character.voiceover_toggled.connect(self.voiceover_toggled.emit)
+        self.character.off_requested.connect(self.off_requested.emit)
 
         self._data_dir = data_dir
         self._place()

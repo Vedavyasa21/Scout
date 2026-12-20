@@ -38,7 +38,7 @@ ICON_FONT = "'Segoe Fluent Icons','Segoe MDL2 Assets'"
 # Code points shared by both Windows icon fonts.
 ICON_MIC, ICON_SEND, ICON_STOP, ICON_HIDE = "\ue720", "\ue724", "\ue71a", "\ue70d"
 ICON_SOUND, ICON_MUTED, ICON_COPY, ICON_CHECK = "\ue767", "\ue74f", "\ue8c8", "\ue73e"
-ICON_FAIL, ICON_DOT = "\ue711", "\ue76c"
+ICON_FAIL, ICON_DOT, ICON_POWER = "\ue711", "\ue76c", "\ue7e8"
 
 PANEL_WIDTH = 420
 MAX_ANSWER_HEIGHT = 260
@@ -180,6 +180,9 @@ class Dial(QWidget):
         )
 
 
+OFF_TIP = "Turn Scout off (microphone too)"
+
+
 def icon_button(icon: str, tip: str, size: int = 32) -> QPushButton:
     button = QPushButton(icon)
     button.setFixedSize(size, size)
@@ -214,6 +217,7 @@ class ScoutPanel(QFrame):
     stop_clicked = pyqtSignal()
     hide_clicked = pyqtSignal()
     voice_toggled = pyqtSignal()
+    off_clicked = pyqtSignal()
     read_requested = pyqtSignal(str)
     content_changed = pyqtSignal()
 
@@ -244,7 +248,10 @@ class ScoutPanel(QFrame):
         self.voice_btn.clicked.connect(self.voice_toggled)
         self.hide_btn = icon_button(ICON_HIDE, "Hide. “Hey Scout” brings me back")
         self.hide_btn.clicked.connect(self.hide_clicked)
+        off_btn = icon_button(ICON_POWER, OFF_TIP)
+        off_btn.clicked.connect(self.off_clicked)
         header.addWidget(self.voice_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        header.addWidget(off_btn, alignment=Qt.AlignmentFlag.AlignTop)
         header.addWidget(self.hide_btn, alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
 
@@ -475,10 +482,11 @@ class ScoutPill(QWidget):
 
     stop_clicked = pyqtSignal()
     hide_clicked = pyqtSignal()
+    off_clicked = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(280, 52)
+        self.setFixedSize(320, 52)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Click to open Scout")
         row = QHBoxLayout(self)
@@ -492,6 +500,9 @@ class ScoutPill(QWidget):
         self.stop_btn = icon_button(ICON_STOP, "Stop", 30)
         self.stop_btn.clicked.connect(self.stop_clicked)
         row.addWidget(self.stop_btn)
+        off_btn = icon_button(ICON_POWER, OFF_TIP, 30)
+        off_btn.clicked.connect(self.off_clicked)
+        row.addWidget(off_btn)
         hide_btn = icon_button(ICON_HIDE, "Hide. “Hey Scout” brings me back", 30)
         hide_btn.clicked.connect(self.hide_clicked)
         row.addWidget(hide_btn)

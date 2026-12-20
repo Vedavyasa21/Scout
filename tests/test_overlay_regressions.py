@@ -166,6 +166,59 @@ def test_overheard_speech_is_dropped_and_does_not_extend_listening(qt_app, setti
     window.close()
 
 
+@pytest.mark.parametrize("phrase", ["Go to sleep mode.", "Close.", "Bye."])
+def test_a_close_command_hides_scout_instead_of_becoming_a_task(
+    qt_app, settings, monkeypatch, phrase
+) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=True
+    )
+    monkeypatch.setattr(window.worker, "start", lambda: pytest.fail("ran as a task"))
+    for say in (window._on_utterance_text, window._start_agent_request):
+        window.start_voice = lambda: None  # no microphone in tests
+        window._do_wake_and_listen()
+        assert window.isVisible() and window.companion.isVisible()
+        window._conversation = True
+        say(phrase)
+        assert not window.isVisible() and not window._conversation
+        window._on_worker_finished("title", "Late answer.", 0.2, [])  # a task still running
+        qt_app.processEvents()
+        assert not window.isVisible() and not window.companion.isVisible()
+    window.close()
+
+
+def test_off_switch_frees_the_microphone_and_survives_a_restart(qt_app, settings) -> None:
+    def build() -> tuple[ScoutOverlayWindow, list[str]]:
+        window = ScoutOverlayWindow(
+            settings, enable_wake_word=False, enable_hotkey=False, enable_companion=True
+        )
+        calls: list[str] = []
+        window.wake_listener = SimpleNamespace(
+            start=lambda: calls.append("start"), stop=lambda: calls.append("stop"),
+            resume=lambda: None, pause=lambda: None, end_conversation=lambda: None,
+            start_conversation=lambda *_a: calls.append("talk"),
+            continuous=True, available=True, status="ok",
+        )  # fmt: skip
+        return window, calls
+
+    window, calls = build()
+    window._conversation = True
+    window._on_utterance_text("Turn off Scout.")
+    assert calls == ["stop"] and not window.isVisible() and not window.companion.isVisible()
+    window.close()
+
+    window, calls = build()  # the next sign-in: still off, nothing on screen
+    assert not window.listening_on
+    assert not window.isVisible() and not window.companion.isVisible()
+    window._do_wake_and_listen()  # tray click or hotkey
+    assert calls == ["start", "talk"] and window.listening_on and window.isVisible()
+    window.close()
+
+    window, _calls = build()
+    assert window.listening_on
+    window.close()
+
+
 def test_provider_json_is_never_shown_to_the_user() -> None:
     from scout.desktop.overlay import plain_error
 
@@ -379,6 +432,7 @@ def test_conversation_queues_tasks_said_while_busy_and_runs_them_next(qt_app) ->
         worker=SimpleNamespace(isRunning=lambda: running[0]),
         _start_agent_request=started.append,
         _show_queue=lambda: None,
+        _handle_close_command=lambda _text: False,
         emergency_stop=lambda: started.append("STOPPED"),
     )
     stub._start_next_queued = lambda: ScoutOverlayWindow._start_next_queued(stub)

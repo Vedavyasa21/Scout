@@ -37,10 +37,13 @@ _STOP_WORDS = {
     "stop", "stop it", "stop now", "stop that", "stop stop", "cancel", "cancel that",
     "cancel it", "abort", "never mind", "nevermind", "forget it", "nothing",
 }  # fmt: skip
-_GOODBYE_WORDS = {
-    "goodbye", "good bye", "bye", "bye bye", "stop listening", "go to sleep", "sleep",
-    "that's all", "that is all", "thats all", "we're done", "dismiss", "close",
-}  # fmt: skip
+# The whole utterance must match, so "close Notepad" stays a task.
+_GOODBYE = re.compile(
+    r"(?:(?:you can|you may|can you|now|just) )*"
+    r"(?:(?:go )?(?:back )?(?:to )?sleep(?: mode)?|(?:good ?)?bye(?: bye)?"
+    r"|go away|that'?s all|that is all|we'?re done|dismiss|exit|quit"
+    r"|(?:close|hide)(?: (?:the )?(?:scout|yourself|panel|overlay|assistant))?)(?: now)?"
+)
 # What Whisper writes for silence or room noise; never a real request.
 _HALLUCINATIONS = {
     "thank you",
@@ -49,7 +52,6 @@ _HALLUCINATIONS = {
     "thanks for watching",
     "thank you for watching",
     "you",
-    "bye",
 }
 _POLITE = re.compile(r"^(?:(?:hey|ok|okay|please|scout)\s+)+|(?:\s+(?:please|scout))+$")
 
@@ -78,6 +80,18 @@ def strip_wake(text: str) -> str:
     return _WAKE_HEAD.sub("", text, count=1).strip()
 
 
+# "Scout" itself is already stripped, so "turn off" here was "turn off Scout".
+_POWER_OFF = re.compile(
+    r"(?:(?:you can|can you|now|just) )*(?:stop listening|(?:turn|switch|power) "
+    r"(?:off(?: (?:yourself|the mic|the microphone))?|(?:yourself|scout) off))(?: now)?"
+)
+
+
+def is_power_off(text: str) -> bool:
+    """True for "turn off Scout" or "stop listening": the microphone goes off too."""
+    return _POWER_OFF.fullmatch(_bare(text)) is not None
+
+
 def is_stop(text: str) -> bool:
     """True when the whole utterance is a stop word, so "stop the timer" stays a task."""
     return _bare(text) in _STOP_WORDS
@@ -85,7 +99,7 @@ def is_stop(text: str) -> bool:
 
 def is_goodbye(text: str) -> bool:
     """True when the user ends a conversation ("goodbye", "that's all", "go to sleep")."""
-    return _bare(text) in _GOODBYE_WORDS
+    return _GOODBYE.fullmatch(_bare(text)) is not None
 
 
 def is_hallucination(text: str) -> bool:
