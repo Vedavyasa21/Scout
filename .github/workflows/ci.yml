@@ -44,4 +44,11 @@ jobs:
       - name: Test
         env:
           QT_QPA_PLATFORM: offscreen
-        run: pytest
+        shell: bash
+        # Failures also become annotations, readable without opening the log.
+        run: |
+          set +e
+          pytest --tb=short 2>&1 | tee pytest.txt
+          code=${PIPESTATUS[0]}
+          grep -E '^(FAILED|ERROR|E  )' pytest.txt | head -9 | sed 's/^/::error::/'
+          exit $code
