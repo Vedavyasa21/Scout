@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,21 @@ from scout.tools.editing import (
     move_path,
     write_file,
 )
+
+
+@pytest.fixture(autouse=True)
+def recycled(monkeypatch) -> list[Path]:
+    """Keep test files out of the real Recycle Bin."""
+    from scout.tools import editing
+
+    paths: list[Path] = []
+
+    def fake(path: Path) -> None:
+        paths.append(path)
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    monkeypatch.setattr(editing, "_recycle", fake)
+    return paths
 
 
 def _ctx(settings) -> ToolContext:
@@ -48,9 +65,7 @@ def test_write_refuses_overwrite_without_flag(workspace: Path, settings) -> None
 def test_write_overwrites_when_asked(workspace: Path, settings) -> None:
     target = workspace / "keep.txt"
     target.write_text("original")
-    result = write_file(
-        {"path": str(target), "content": "new", "overwrite": True}, _ctx(settings)
-    )
+    result = write_file({"path": str(target), "content": "new", "overwrite": True}, _ctx(settings))
     assert result.ok
     assert target.read_text() == "new"
 
@@ -91,7 +106,9 @@ def test_edit_replaces_one_occurrence(workspace: Path, settings) -> None:
 def test_edit_requires_unique_text(workspace: Path, settings) -> None:
     target = workspace / "app.py"
     target.write_text("x = 1\nx = 1\n")
-    result = edit_file({"path": str(target), "old_text": "x = 1", "new_text": "x = 2"}, _ctx(settings))
+    result = edit_file(
+        {"path": str(target), "old_text": "x = 1", "new_text": "x = 2"}, _ctx(settings)
+    )
     assert not result.ok
     assert "appears 2 times" in (result.error or "")
 
@@ -150,20 +167,33 @@ def test_move_path(workspace: Path, settings) -> None:
     source = workspace / "old.txt"
     source.write_text("x")
     destination = workspace / "nested" / "new.txt"
-    result = move_path(
-        {"source": str(source), "destination": str(destination)}, _ctx(settings)
-    )
+    result = move_path({"source": str(source), "destination": str(destination)}, _ctx(settings))
     assert result.ok
     assert not source.exists()
     assert destination.read_text() == "x"
 
 
-def test_delete_file(workspace: Path, settings) -> None:
+def test_delete_file(workspace: Path, settings, recycled) -> None:
     target = workspace / "gone.txt"
     target.write_text("x")
     result = delete_path({"path": str(target)}, _ctx(settings))
     assert result.ok
     assert not target.exists()
+    assert recycled == ([target] if os.name == "nt" else [])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Recycle Bin")
+def test_a_failed_recycle_never_deletes_for_good(workspace: Path, settings, monkeypatch) -> None:
+    from scout.tools import editing
+
+    def refuse(_path: Path) -> None:
+        raise OSError("bin unavailable")
+
+    monkeypatch.setattr(editing, "_recycle", refuse)
+    target = workspace / "keep.txt"
+    target.write_text("x")
+    assert not delete_path({"path": str(target)}, _ctx(settings)).ok
+    assert target.exists()
 
 
 def test_delete_non_empty_directory_needs_recursive(workspace: Path, settings) -> None:

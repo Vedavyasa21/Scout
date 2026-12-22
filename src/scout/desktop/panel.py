@@ -80,8 +80,12 @@ _STEP_LABELS = {
     "read_file": "Reading a file",
     "write_file": "Writing a file",
     "run_command": "Running a command",
+    "delete_path": "Deleting {path}",
     "remember": "Saving that to memory",
     "recall": "Checking memory",
+    "set_reminder": "Setting a reminder",
+    "list_reminders": "Checking your reminders",
+    "cancel_reminder": "Cancelling a reminder",
 }
 
 

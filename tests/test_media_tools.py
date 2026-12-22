@@ -38,9 +38,7 @@ def test_unsafe_output_name_is_sanitised(monkeypatch, tmp_path: Path, settings) 
         "scout.tools.media._generate_image_bytes",
         lambda prompt, model, api_key: (b"data", "image/png"),
     )
-    result = generate_image(
-        {"prompt": "x", "output_name": "../../escape me"}, _ctx(settings)
-    )
+    result = generate_image({"prompt": "x", "output_name": "../../escape me"}, _ctx(settings))
     assert result.ok
     assert Path(result.data["path"]).parent == tmp_path
     assert ".." not in Path(result.data["path"]).name

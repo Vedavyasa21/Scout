@@ -34,6 +34,7 @@ COOLDOWN_SECONDS = 2.5
 BLOCK_FRAMES = 800  # 50 ms
 BLOCK_SECONDS = BLOCK_FRAMES / SAMPLERATE
 MIN_VOICED_SECONDS = 0.3  # shorter sounds are clicks and coughs
+MIN_ANSWER_SECONDS = 0.15  # a spoken "no" lasts about 0.25 s
 MAX_UTTERANCE_SECONDS = 25.0
 STALL_SECONDS = 4.0  # a live microphone delivers audio constantly, even silence
 
@@ -177,6 +178,7 @@ class VoskWakeDetector:
         # Conversation mode: every utterance goes to on_utterance(pcm), with no
         # wake phrase needed, and on_level gets the live mic level.
         self.conversation = threading.Event()
+        self.min_voiced = MIN_VOICED_SECONDS
         self.on_utterance: Callable[[bytes], None] | None = None
         self.on_level: Callable[[float], None] | None = None
 
@@ -322,7 +324,7 @@ class VoskWakeDetector:
 
                 if utterance is not None:
                     pcm, voiced = utterance
-                    if (in_conversation or woke) and voiced >= MIN_VOICED_SECONDS:
+                    if (in_conversation or woke) and voiced >= self.min_voiced:
                         self._deliver(pcm)
                     if woke:
                         recognizer.Reset()

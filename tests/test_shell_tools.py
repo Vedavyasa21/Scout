@@ -13,8 +13,12 @@ def _ctx(settings) -> ToolContext:
     return ToolContext.from_settings(settings, AllowAllApprover())
 
 
-def _completed(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
-    return subprocess.CompletedProcess(args=["git"], returncode=returncode, stdout=stdout, stderr=stderr)
+def _completed(
+    returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(
+        args=["git"], returncode=returncode, stdout=stdout, stderr=stderr
+    )
 
 
 def test_program_outside_allowlist_is_refused(monkeypatch, workspace: Path, settings) -> None:
@@ -49,9 +53,7 @@ def test_runs_and_reports_exit_code(monkeypatch, workspace: Path, settings) -> N
 
     monkeypatch.setattr("scout.tools.shell.shutil.which", lambda name: "C:/bin/git.exe")
     monkeypatch.setattr("scout.tools.shell.subprocess.run", fake_run)
-    result = run_command(
-        {"command": "git", "args": ["status", "--short"]}, _ctx(settings)
-    )
+    result = run_command({"command": "git", "args": ["status", "--short"]}, _ctx(settings))
     assert result.ok
     assert result.data["success"] is True
     assert result.data["exit_code"] == 0
@@ -95,7 +97,9 @@ def test_output_is_capped(monkeypatch, workspace: Path, settings) -> None:
     assert len(result.data["stdout"]) < 25_000
 
 
-def test_working_directory_is_confined(monkeypatch, tmp_path: Path, workspace: Path, settings) -> None:
+def test_working_directory_is_confined(
+    monkeypatch, tmp_path: Path, workspace: Path, settings
+) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.setattr("scout.tools.shell.shutil.which", lambda name: "C:/bin/git.exe")

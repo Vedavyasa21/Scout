@@ -24,7 +24,7 @@ from scout.config import DEFAULT_WAKE_WORDS
 from scout.providers import ModelProvider
 from scout.voice import BLOCK_SECONDS, CHANNELS, SAMPLERATE, SPEECH_RMS, encode_wav, rms
 from scout.voice.sapi_wake import SapiWakeDetector
-from scout.voice.vosk_wake import VoskWakeDetector
+from scout.voice.vosk_wake import MIN_ANSWER_SECONDS, MIN_VOICED_SECONDS, VoskWakeDetector
 
 logger = logging.getLogger("scout.voice.wake")
 
@@ -261,6 +261,11 @@ class WakeWordListener:
             self._sapi.on_utterance = on_utterance
             self._sapi.on_level = on_level
             self._sapi.conversation.set()
+
+    def expect_answer(self, waiting: bool) -> None:
+        """Also let a very short "no" through while a question is open."""
+        if isinstance(self._sapi, VoskWakeDetector):
+            self._sapi.min_voiced = MIN_ANSWER_SECONDS if waiting else MIN_VOICED_SECONDS
 
     def end_conversation(self) -> None:
         if isinstance(self._sapi, VoskWakeDetector):

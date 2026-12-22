@@ -254,7 +254,9 @@ def test_stream_awaits_the_async_sdk_iterator(monkeypatch) -> None:
     async def open_stream(_contents, _config):
         return FakeStream([_stream_chunk([part])])
 
-    monkeypatch.setattr(provider, "_open_stream", lambda contents, config: open_stream(contents, config))
+    monkeypatch.setattr(
+        provider, "_open_stream", lambda contents, config: open_stream(contents, config)
+    )
 
     chunks = _collect(provider)
 

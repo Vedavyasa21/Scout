@@ -60,6 +60,58 @@ class PermissionDeniedError(ToolError):
     """Raised when the policy engine denies a tool call."""
 
 
+# Actions that delete, run or send something. They are asked about every time, even
+# with full access, because overheard speech can start a task.
+_ALWAYS_ASK = frozenset({"delete_path", "run_command", "gmail_send"})
+_INPUT_TOOLS = frozenset({"type_text", "press_keys", "click_element"})
+_RISKY_BUTTON = re.compile(
+    r"\b(send|post|publish|delete|remove|erase|uninstall|format|empty|reset|buy|pay|"
+    r"purchase|place order|checkout)\b",
+    re.IGNORECASE,
+)
+# Typing here can run a program ("explorer" is also the Run box and the address bar).
+_COMMAND_WINDOW = re.compile(
+    r"\b(cmd|command prompt|powershell|pwsh|windowsterminal|terminal|conhost|openconsole|wsl|"
+    r"ubuntu|bash|mintty|putty)\b",
+    re.IGNORECASE,
+)
+_MESSAGE_WINDOW = re.compile(
+    r"whatsapp|telegram|discord|slack|teams|messenger|instagram|signal|gmail|outlook|\bolk\b|"
+    r"\bmail\b",
+    re.IGNORECASE,
+)
+
+
+def is_risky(name: str, arguments: dict[str, Any]) -> bool:
+    """True when this exact call deletes, overwrites, runs or sends something.
+
+    shortcut: a click at bare x/y coordinates cannot be judged; upgrade by reading
+    the element under the pointer first.
+    """
+    if name in _ALWAYS_ASK or (name in {"write_file", "move_path"} and arguments.get("overwrite")):
+        return True
+    if name not in _INPUT_TOOLS:
+        return False
+    if name == "click_element" and _RISKY_BUTTON.search(str(arguments.get("name") or "")):
+        return True
+    keys = {str(key).strip().lower() for key in arguments.get("keys") or ()}
+    if keys & {"delete", "del"}:
+        return True
+    text = str(arguments.get("text") or "")
+    if name == "click_element" and not text and not arguments.get("press_enter"):
+        return False
+
+    from scout.perception import active_window_info
+
+    info = active_window_info()
+    process, title = str(info.get("process") or ""), str(info.get("title") or "")
+    window = f"{process} {title} {arguments.get('window_title') or ''}"
+    if _COMMAND_WINDOW.search(window) or (text and process.lower().startswith("explorer")):
+        return True
+    enter = bool(keys & {"enter", "return"}) or "\n" in text or bool(arguments.get("press_enter"))
+    return enter and _MESSAGE_WINDOW.search(window) is not None
+
+
 @dataclass(frozen=True)
 class ToolContext:
     """Runtime dependencies handed to every tool handler."""
@@ -341,7 +393,8 @@ class ToolRegistry:
 
         audit = context.audit
         full_access = getattr(context.settings, "full_access", False)
-        decision_kind = self.policy.evaluate(tool, full_access)
+        risky = is_risky(name, validated)
+        decision_kind = self.policy.evaluate(tool, full_access, risky=risky)
 
         if decision_kind is PermissionDecision.DENY:
             if audit is not None:
@@ -363,6 +416,7 @@ class ToolRegistry:
                 permission=tool.permission,
                 arguments=validated,
                 description=tool.description,
+                risky=risky,
             )
             if audit is not None:
                 audit.record(
@@ -414,7 +468,8 @@ class ToolRegistry:
                 # DENY, None, a bool or any unexpected value fails closed.
                 return ToolResult(
                     ok=False,
-                    error=f"The user denied permission to run '{tool.name}'.",
+                    error=f"The user denied permission to run '{tool.name}', so it was not done. "
+                    "Say that in one sentence. Do not ask again or try another way.",
                 )
             # Do not count time spent deciding as tool execution time.
             started = time.perf_counter()
@@ -459,6 +514,7 @@ def build_registry() -> ToolRegistry:
         media,
         memory_tools,
         planning,
+        reminders,
         routing,
         shell,
         skill_tools,
@@ -476,6 +532,7 @@ def build_registry() -> ToolRegistry:
     planning.register(registry)
     routing.register(registry)
     memory_tools.register(registry)
+    reminders.register(registry)
     skill_tools.register(registry)
     workspace.register(registry)
     communication.register(registry)

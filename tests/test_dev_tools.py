@@ -14,7 +14,9 @@ def _ctx(settings) -> ToolContext:
 
 
 def _completed(returncode: int = 0, stdout: str = "", stderr: str = ""):
-    return subprocess.CompletedProcess(args=["git"], returncode=returncode, stdout=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(
+        args=["git"], returncode=returncode, stdout=stdout, stderr=stderr
+    )
 
 
 def test_missing_git_is_reported(monkeypatch, workspace: Path, settings) -> None:

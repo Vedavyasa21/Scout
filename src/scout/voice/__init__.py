@@ -92,6 +92,17 @@ def is_power_off(text: str) -> bool:
     return _POWER_OFF.fullmatch(_bare(text)) is not None
 
 
+# "okay" and "sure" are left out: too common in speech that is not for Scout.
+_YES = re.compile(r"(?:yes|yeah|yep)(?: (?:yes|please|scout|do it|go ahead|allow(?: it)?))*|do it|go ahead|allow(?: it)?")  # fmt: skip
+_NO = re.compile(r"(?:no|nope)(?: (?:no|thanks|thank you|scout|don'?t(?: do it)?))*|don'?t(?: do it)?|do not|deny")  # fmt: skip
+
+
+def yes_or_no(text: str) -> bool | None:
+    """The answer to an approval question; None when the sentence is not one."""
+    bare = _bare(text)
+    return True if _YES.fullmatch(bare) else False if _NO.fullmatch(bare) else None
+
+
 def is_stop(text: str) -> bool:
     """True when the whole utterance is a stop word, so "stop the timer" stays a task."""
     return _bare(text) in _STOP_WORDS

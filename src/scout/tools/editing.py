@@ -3,11 +3,13 @@
 Writes are the first half of the JARVIS-style tool set Scout was missing. They
 follow the same rule as every other tool: model-supplied paths are resolved
 (symlinks and `..` included), confined to an approved workspace, and authorized
-by the central policy gate. Delete is HIGH_RISK and always asks first.
+by the central policy gate. Delete is HIGH_RISK, always asks first, and goes to
+the Recycle Bin on Windows.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 from pathlib import Path
@@ -249,6 +251,29 @@ def move_path(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     return ToolResult(ok=True, data={"source": str(source), "destination": str(destination)})
 
 
+def _recycle(path: Path) -> None:
+    """Move to the Windows Recycle Bin; OSError when Windows did not do it."""
+
+    class FileOp(ctypes.Structure):  # SHFILEOPSTRUCTW
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("func", ctypes.c_uint),
+            ("source", ctypes.c_wchar_p),
+            ("target", ctypes.c_wchar_p),
+            ("flags", ctypes.c_ushort),
+            ("aborted", ctypes.c_int),
+            ("mappings", ctypes.c_void_p),
+            ("title", ctypes.c_wchar_p),
+        ]
+
+    # FO_DELETE; silent, no confirmation, allow undo, no error box, and
+    # FOF_WANTNUKEWARNING: Windows asks before deleting what the bin cannot hold.
+    op = FileOp(func=3, source=f"{path}\0", flags=0x4 | 0x10 | 0x40 | 0x400 | 0x4000)
+    code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if code or op.aborted or path.exists():
+        raise OSError(f"Windows could not move it to the Recycle Bin (code {code})")
+
+
 def delete_path(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     try:
         path = _resolve(args["path"], ctx)
@@ -285,20 +310,18 @@ def delete_path(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
                     f"{MAX_DELETE_ENTRIES:,} limit. Delete it deliberately outside Scout."
                 ),
             )
-        try:
-            if recursive:
-                shutil.rmtree(path)
-            else:
-                path.rmdir()
-        except OSError as exc:
-            return ToolResult(ok=False, error=f"Could not delete '{path}': {exc}")
-        return ToolResult(ok=True, data={"path": str(path), "type": "directory"})
-
+    kind = "directory" if path.is_dir() else "file"
+    recycled = os.name == "nt"
     try:
-        path.unlink()
+        if recycled:
+            _recycle(path)
+        elif kind == "directory":
+            shutil.rmtree(path)
+        else:
+            path.unlink()
     except OSError as exc:
         return ToolResult(ok=False, error=f"Could not delete '{path}': {exc}")
-    return ToolResult(ok=True, data={"path": str(path), "type": "file"})
+    return ToolResult(ok=True, data={"path": str(path), "type": kind, "recycle_bin": recycled})
 
 
 def register(registry: ToolRegistry) -> None:
@@ -421,7 +444,7 @@ def register(registry: ToolRegistry) -> None:
             name="delete_path",
             description=(
                 "Delete a file or folder inside a workspace. Non-empty folders "
-                "need recursive=true. This is irreversible and always asks first."
+                "need recursive=true. Always asks first. On Windows it goes to the Recycle Bin."
             ),
             parameters={
                 "type": "object",

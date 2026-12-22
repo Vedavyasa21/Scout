@@ -41,10 +41,11 @@ class ApprovalRequest:
     permission: PermissionLevel
     arguments: dict[str, Any]
     description: str
+    risky: bool = False  # deletes, runs or sends something: asked every single time
 
     @property
     def is_high_risk(self) -> bool:
-        return self.permission is PermissionLevel.HIGH_RISK
+        return self.risky or self.permission is PermissionLevel.HIGH_RISK
 
 
 @runtime_checkable
@@ -108,11 +109,19 @@ class PolicyEngine:
             if deny is not None:
                 self._denied = set(deny)
 
-    def evaluate(self, tool: Any, full_access: bool | None = None) -> PermissionDecision:
-        """Return AUTO, ASK or a hard DENY. Hard deny beats full access."""
+    def evaluate(
+        self, tool: Any, full_access: bool | None = None, *, risky: bool = False
+    ) -> PermissionDecision:
+        """Return AUTO, ASK or a hard DENY. Hard deny beats full access.
+
+        A `risky` call asks even with full access or a session grant; only naming
+        the tool in SCOUT_AUTO_APPROVE_TOOLS skips that question.
+        """
         with self._lock:
             if tool.name in self._denied:
                 return PermissionDecision.DENY
+            if risky and tool.name not in self._auto_approve:
+                return PermissionDecision.ASK
             if full_access or (full_access is None and self.full_access):
                 return PermissionDecision.AUTO
             if tool.permission in self.AUTO_ALLOWED:

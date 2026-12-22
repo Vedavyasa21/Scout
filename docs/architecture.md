@@ -214,14 +214,16 @@ bounds and enums are enforced, and `true` is not accepted for an integer field.
 - `SCOUT_DENIED_TOOLS` is checked first and blocks a tool even with full access;
 - `SCOUT_AUTO_APPROVE_TOOLS` and session grants skip the prompt but are audited;
 - `READ`/`LOW_RISK` are automatic; `WRITE`/`EXECUTE`/`HIGH_RISK` require an
-  `Approver` unless full access is explicitly enabled.
+  `Approver` unless full access is explicitly enabled;
+- calls that delete, overwrite, run or send something (`is_risky` in
+  `tools/base.py`) ask every time, even with full access or a session grant.
 
 The interactive approvers are:
 
 - the CLI renders a Rich panel with the tool, permission and exact arguments;
 - the overlay shows a PyQt dialog on the GUI thread while the worker waits
-  (`OverlayApprover`); high-risk actions require typing `allow`, and each dialog
-  has a Stop Scout button;
+  (`OverlayApprover`); a clear spoken yes or no also answers it, and each
+  dialog has a Stop Scout button;
 - without an interactive approver the call is denied, so piped/CI runs cannot
   approve themselves;
 - `ALLOW_SESSION` remembers that tool for the rest of the session;
@@ -320,7 +322,8 @@ characters, and `write_file` refuses to replace an existing file unless
 `overwrite=true`. `edit_file` requires the old text to match verbatim and to be
 unique unless `replace_all` is set, so an edit cannot silently hit the wrong
 occurrence. `delete_path` is `HIGH_RISK`, refuses a workspace root, requires
-`recursive=true` for a non-empty folder, and caps the delete at 20,000 entries.
+`recursive=true` for a non-empty folder, caps the delete at 20,000 entries,
+and moves to the Recycle Bin on Windows.
 
 `tools/shell.py` is deliberately not a shell. `run_command` takes a program name
 and an argument array and runs it with `shell=False`. The program must be on

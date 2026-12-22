@@ -250,9 +250,7 @@ def test_read_only_calls_in_one_reply_run_concurrently(settings) -> None:
         )
     )
     calls = [ToolCall(name="slow_probe", arguments={}, call_id=f"c{i}") for i in range(3)]
-    provider = StreamProvider(
-        [[ProviderChunk(tool_calls=calls)], [ProviderChunk(text="ok")]]
-    )
+    provider = StreamProvider([[ProviderChunk(tool_calls=calls)], [ProviderChunk(text="ok")]])
     agent = Agent(provider=provider, registry=registry, settings=settings)
     started = time.perf_counter()
     result = asyncio.run(agent.run_async("go"))

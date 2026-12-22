@@ -181,9 +181,7 @@ def test_stream_falls_back_before_any_output() -> None:
 
 def test_stream_does_not_duplicate_output_after_a_partial_reply() -> None:
     provider = HybridProvider(
-        primary=ScriptedProvider(
-            "gemini", "cloud", chunks=["par", "tial"], fail_after_first=True
-        ),
+        primary=ScriptedProvider("gemini", "cloud", chunks=["par", "tial"], fail_after_first=True),
         fallback=ScriptedProvider("ollama", "local", chunks=["fallback"]),
         monitor=_monitor(True),
     )

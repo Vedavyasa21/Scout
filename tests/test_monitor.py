@@ -33,9 +33,7 @@ def test_ocr_match_scores_below_a_title_match() -> None:
 
 
 def test_threshold_can_suppress_a_match() -> None:
-    monitor = _monitor(
-        {"title": "Editor", "process": "code", "text": "build"}, threshold=10
-    )
+    monitor = _monitor({"title": "Editor", "process": "code", "text": "build"}, threshold=10)
     assert monitor.check_once() is None
 
 

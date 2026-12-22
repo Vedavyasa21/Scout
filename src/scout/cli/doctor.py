@@ -246,13 +246,13 @@ def _check_workspaces(settings: Settings) -> list[Check]:
 
 
 def _check_access(settings: Settings) -> Check:
-    """Full access is convenient but removes the human approval gate."""
+    """Full access is convenient but removes most of the human approval gate."""
     if settings.full_access:
         return Check(
             "Tool approvals",
             WARN,
-            "SCOUT_FULL_ACCESS=true bypasses every WRITE/EXECUTE/HIGH_RISK prompt; "
-            "set it to false for normal use",
+            "SCOUT_FULL_ACCESS=true: only deleting, overwriting, running commands and "
+            "sending ask first; set it to false to be asked about every change",
         )
     return Check("Tool approvals", OK, "WRITE/EXECUTE/HIGH_RISK actions ask first")
 

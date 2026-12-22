@@ -26,6 +26,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import (
@@ -45,10 +46,8 @@ from PyQt6.QtGui import (
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
-    QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
-    QInputDialog,
     QMenu,
     QMessageBox,
     QSystemTrayIcon,
@@ -97,6 +96,7 @@ from scout.voice import (
     mic_device,
     record_wav,
     strip_wake,
+    yes_or_no,
 )
 from scout.voice.service import (
     speak_reply,
@@ -196,6 +196,7 @@ class OverlayApprover(QObject):
     """
 
     requested = pyqtSignal(object)
+    withdrawn = pyqtSignal()  # stopped or hidden: the open question must close
 
     def __init__(self, parent: QObject | None = None, *, timeout: float = 120.0) -> None:
         super().__init__(parent)
@@ -225,6 +226,7 @@ class OverlayApprover(QObject):
 
     def cancel_pending(self) -> None:
         self.resolve(ApprovalDecision.DENY)
+        self.withdrawn.emit()
 
 
 # ----------------------------------------------------------------------
@@ -246,6 +248,7 @@ class ScoutOverlayWindow(QWidget):
     sig_speech_done = pyqtSignal(int)
     sig_mic_level = pyqtSignal(float)
     sig_utterance = pyqtSignal(str)
+    sig_answer = pyqtSignal(str, int)  # speech that began while question N was open
     sig_step = pyqtSignal(str)
     sig_step_done = pyqtSignal(bool)
 
@@ -297,6 +300,7 @@ class ScoutOverlayWindow(QWidget):
         self.approver.requested.connect(
             self._on_approval_requested, Qt.ConnectionType.QueuedConnection
         )
+        self.approver.withdrawn.connect(self._close_approval)
         self.provider = create_provider(settings)
         self.agent = Agent(
             provider=self.provider,
@@ -372,11 +376,15 @@ class ScoutOverlayWindow(QWidget):
         self._conversation = False
         self._task_queue: list[str] = []
         self._approval_open = False
+        self._approval_box: QMessageBox | None = None
+        self._approval_id = 0
+        self._approval_since = 0.0
         self._wake_warned = False
         self._speech_quiet_at = 0.0
         self._conv_timer = QTimer(self)
         self._conv_timer.setSingleShot(True)
         self._conv_timer.timeout.connect(self._on_conversation_idle)
+        self.sig_answer.connect(self._on_spoken_answer, Qt.ConnectionType.QueuedConnection)
         self.sig_utterance.connect(self._on_utterance_text, Qt.ConnectionType.QueuedConnection)
 
         # Background Listeners (Wake Word & Hotkey)
@@ -406,6 +414,12 @@ class ScoutOverlayWindow(QWidget):
         self._wake_status_timer.setSingleShot(True)
         self._wake_status_timer.timeout.connect(self._report_wake_status)
         self._wake_status_timer.start(4000)
+
+        # Reminders ring even while Scout is off or hidden; off only closes the mic.
+        self._ringing: dict[int, list] = {}  # id -> [message box, beeps left]
+        self._reminder_timer = QTimer(self)
+        self._reminder_timer.timeout.connect(self._check_reminders)
+        self._reminder_timer.start(2000)
 
         # Opt-in proactive monitor. It samples on its own daemon thread and
         # reports through a queued signal, so screen OCR never blocks the UI.
@@ -510,6 +524,7 @@ class ScoutOverlayWindow(QWidget):
 
     def dismiss(self) -> None:
         """Hide to the tray. The wake phrase keeps listening; only Quit ends Scout."""
+        self.approver.cancel_pending()  # an open question counts as "no"
         self._end_conversation()
         self.hide()
         if self.companion is not None:
@@ -729,9 +744,14 @@ class ScoutOverlayWindow(QWidget):
         """A sentence from the always-open mic (detector thread)."""
         if self.state == "speaking" or time.monotonic() < self._speech_quiet_at:
             return  # Scout's own voice coming back through the speakers
-        threading.Thread(target=self._transcribe_utterance, args=(pcm,), daemon=True).start()
+        began = time.monotonic() - len(pcm) / (SAMPLERATE * 2)
+        # Words said before the question appeared must never answer it.
+        question = self._approval_id if self._approval_open and began >= self._approval_since else 0
+        threading.Thread(
+            target=self._transcribe_utterance, args=(pcm, question), daemon=True
+        ).start()
 
-    def _transcribe_utterance(self, pcm: bytes) -> None:
+    def _transcribe_utterance(self, pcm: bytes, question: int = 0) -> None:
         try:
             recording = Recording(wav=encode_wav(pcm), duration=len(pcm) / (SAMPLERATE * 2))
             text = clean_transcript(transcribe_recording(self.settings, self.provider, recording))
@@ -742,8 +762,23 @@ class ScoutOverlayWindow(QWidget):
             self.sig_ui_error.emit("I could not hear that", str(exc))
             return
         text = strip_wake(text)
-        if text and not is_hallucination(text):
+        if text and question and yes_or_no(text) is not None:
+            self.sig_answer.emit(text, question)
+        elif text and not is_hallucination(text):
             self.sig_utterance.emit(text)
+
+    def _on_spoken_answer(self, text: str, question: int) -> None:
+        box = self._approval_box
+        if box is None or question != self._approval_id:
+            return  # that question is already closed
+        logger.info("approval answered by voice: %s", text)
+        role = QMessageBox.ButtonRole
+        wanted = role.AcceptRole if yes_or_no(text) else role.RejectRole
+        next(b for b in box.buttons() if box.buttonRole(b) == wanted).click()
+
+    def _close_approval(self) -> None:
+        if self._approval_box is not None:
+            self._approval_box.reject()
 
     def _on_utterance_text(self, text: str) -> None:
         if not self._conversation:
@@ -758,7 +793,7 @@ class ScoutOverlayWindow(QWidget):
             self._show_queue()
             return
         if self._approval_open:
-            return  # answer the approval dialog first
+            return  # only a clear yes or no counts while a question is open
         if busy:
             if len(self._task_queue) >= MAX_QUEUED_TASKS:
                 self.panel.hint_lbl.setText(f"Queue is full. Not added: “{text}”")
@@ -882,63 +917,79 @@ class ScoutOverlayWindow(QWidget):
         if self.approver.answered:
             return
         decision = ApprovalDecision.DENY
+        before = ctypes.windll.user32.GetForegroundWindow() if os.name == "nt" else 0
+        listener = self.wake_listener
+        # A typed task has no open microphone: listen for the answer only.
+        borrow_mic = bool(
+            listener and listener.continuous and self.listening_on and not self._conversation
+        )
         try:
             self.show()
             self.raise_()
             force_foreground_window(int(self.winId()))
+            self._approval_id += 1
+            self._approval_since = time.monotonic()
             self._approval_open = True
+            if listener:
+                listener.expect_answer(True)
+            if borrow_mic:
+                self._conversation = True
+                listener.start_conversation(self._on_utterance_audio, self.sig_mic_level.emit)
             decision = self._ask_for_approval(request)
         except Exception:
             decision = ApprovalDecision.DENY
         finally:
             self._approval_open = False
+            if listener:
+                listener.expect_answer(False)
+            if borrow_mic and self._conversation:
+                self._conversation = False
+                listener.end_conversation()
+            if before and before != int(self.winId()):
+                # Approved typing must land in the user's window, not in Scout's.
+                ctypes.windll.user32.SetForegroundWindow(before)
             self.approver.resolve(decision)
 
     def _ask_for_approval(self, request: ApprovalRequest) -> ApprovalDecision:
-        arguments = json.dumps(request.arguments, ensure_ascii=False, default=str)
+        arguments = "\n".join(f"{key}: {value}" for key, value in request.arguments.items())
         if len(arguments) > 900:
             arguments = arguments[:899] + "…"
-        details = (
-            f"Permission: {request.permission.value.upper()}\n\n"
-            f"{request.description}\n\n"
-            f"Arguments:\n{arguments}"
+        box = QMessageBox(self)
+        box.setWindowTitle("Scout needs your OK")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)  # arguments may contain markup
+        spoken = self._conversation and self.wake_listener and self.wake_listener.continuous
+        box.setText(
+            f"{describe_step(request.tool, request.arguments)}. Is that OK?\n\n{arguments}\n\n"
+            + ("Say “yes” or “no”, or click." if spoken else "Click Yes or No.")
         )
-
-        if request.is_high_risk:
-            dialog = QInputDialog(self)
-            dialog.setWindowTitle("Scout · high-risk action")
-            dialog.setLabelText(
-                f'Allow Scout to run "{request.tool}"?\n\n'
-                f"{details}\n\nType 'allow' to confirm. Cancel stops the task."
-            )
-            dialog.setOkButtonText("Allow once")
-            dialog.setCancelButtonText("Stop Scout")
-            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-            accepted = dialog.exec() == QDialog.DialogCode.Accepted
-            if not accepted:
-                EMERGENCY_STOP.stop_all()
-                return ApprovalDecision.DENY
-            if dialog.textValue().strip().lower() == "allow":
-                return ApprovalDecision.ALLOW_ONCE
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        role = QMessageBox.ButtonRole
+        yes = box.addButton("Yes", role.AcceptRole)
+        session = None
+        if not request.is_high_risk:
+            session = box.addButton("Yes, for this session", role.ActionRole)
+        no = box.addButton("No", role.RejectRole)
+        stop = box.addButton("Stop Scout", role.DestructiveRole)
+        box.setDefaultButton(no)
+        box.setEscapeButton(no)
+        timeout = QTimer(box)  # approve() has given up by then; a late Yes must not linger
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(box.reject)
+        timeout.start(int(self.approver.timeout * 1000))
+        self._approval_box = box
+        try:
+            box.exec()
+        finally:
+            self._approval_box = None
+            timeout.stop()
+        if self.approver.answered:  # stopped or hidden meanwhile
             return ApprovalDecision.DENY
 
-        box = QMessageBox(self)
-        box.setWindowTitle("Scout needs approval")
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(f'Allow Scout to run "{request.tool}"?')
-        box.setInformativeText(details)
-        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        allow_once = box.addButton("Allow once", QMessageBox.ButtonRole.AcceptRole)
-        allow_session = box.addButton("Allow for session", QMessageBox.ButtonRole.ActionRole)
-        deny = box.addButton("Deny", QMessageBox.ButtonRole.RejectRole)
-        stop = box.addButton("Stop Scout", QMessageBox.ButtonRole.DestructiveRole)
-        box.setDefaultButton(deny)
-        box.exec()
-
         clicked = box.clickedButton()
-        if clicked is allow_once:
+        if clicked is yes:
             return ApprovalDecision.ALLOW_ONCE
-        if clicked is allow_session:
+        if session is not None and clicked is session:
             return ApprovalDecision.ALLOW_SESSION
         if clicked is stop:
             EMERGENCY_STOP.stop_all()
@@ -1033,6 +1084,49 @@ class ScoutOverlayWindow(QWidget):
             return
         self._set_state("success", "")
         self._settle_timer.start(2200)
+
+    def _check_reminders(self) -> None:
+        store = self.agent.memory
+        if store is None:
+            return
+        try:
+            due = store.reminders(due_only=True)
+        except Exception as exc:  # a locked database: try again in two seconds
+            logger.warning("reminders could not be read: %s", exc)
+            return
+        for row in due:
+            if row["id"] not in self._ringing:
+                self._ring(row)
+        for entry in self._ringing.values():
+            if entry[1]:
+                entry[1] -= 1
+                QApplication.beep()
+
+    def _ring(self, row: dict) -> None:
+        """Stays on screen, and stored, until the user clicks OK."""
+        due = datetime.fromisoformat(row["due_at"]).astimezone()
+        late = (datetime.now().astimezone() - due).total_seconds() > 120
+        logger.info("reminder %s rings%s", row["id"], " late" if late else "")
+        box = QMessageBox(self)
+        box.setWindowTitle("Scout reminder")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(row["text"] + (f"\n\nThis was due {due:%A at %H:%M}." if late else ""))
+        box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        # Never take the keyboard: a key typed elsewhere must not dismiss it.
+        box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        box.setModal(False)
+        box.finished.connect(lambda _result: self._reminder_seen(row["id"]))
+        self._ringing[row["id"]] = [box, 3]
+        box.show()
+        if self.settings.speak_replies:  # do not hear our own voice as a request
+            self._speech_quiet_at = time.monotonic() + 3 + len(row["text"]) * 0.1
+        self._on_proactive_alert("Reminder", row["text"])
+
+    def _reminder_seen(self, reminder_id: int) -> None:
+        self.agent.memory.delete_reminder(reminder_id)
+        self._ringing.pop(reminder_id)[0].deleteLater()
 
     def _on_proactive_alert(self, title: str, text: str) -> None:
         """Show a monitor alert in the tray and speak it when enabled."""
@@ -1221,6 +1315,10 @@ class ScoutOverlayWindow(QWidget):
             self.dismiss()
             return
         self._wake_status_timer.stop()
+        self._reminder_timer.stop()
+        for box, _beeps in self._ringing.values():  # unseen ones ring again next start
+            box.blockSignals(True)
+            box.close()
         if self._record_cancel is not None:
             self._record_cancel.set()
         self._stop_active_speech()

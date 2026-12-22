@@ -82,9 +82,7 @@ def test_cloud_speech_plays_audio(monkeypatch, settings) -> None:
 
 def test_playback_failure_falls_back_to_os_voice(monkeypatch, settings) -> None:
     spoken: list[tuple[str, int]] = []
-    monkeypatch.setattr(
-        service, "voice_provider_from_settings", lambda _settings: FakeCloud()
-    )
+    monkeypatch.setattr(service, "voice_provider_from_settings", lambda _settings: FakeCloud())
     monkeypatch.setattr(service, "play_audio", lambda data: False)
     monkeypatch.setattr(
         "scout.voice.tts.speak", lambda text, rate=0: spoken.append((text, rate)) or True
@@ -143,9 +141,7 @@ def test_groq_failure_falls_back_to_the_primary(monkeypatch, settings) -> None:
 
 
 def test_stt_provider_gemini_disables_groq(monkeypatch, settings) -> None:
-    configured = settings.model_copy(
-        update={"groq_api_key": "gsk_key", "stt_provider": "gemini"}
-    )
+    configured = settings.model_copy(update={"groq_api_key": "gsk_key", "stt_provider": "gemini"})
     model = FakeModel("gemini transcript")
     assert service.transcribe_recording(configured, model, RECORDING) == "gemini transcript"
     assert model.calls == 1

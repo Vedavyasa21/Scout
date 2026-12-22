@@ -189,9 +189,7 @@ def test_empty_choices_is_an_error(monkeypatch) -> None:
 
 
 def test_factory_builds_groq_and_requires_its_own_key(settings) -> None:
-    configured = settings.model_copy(
-        update={"provider": "groq", "groq_api_key": "gsk_own_key"}
-    )
+    configured = settings.model_copy(update={"provider": "groq", "groq_api_key": "gsk_own_key"})
     provider = create_provider(configured)
     assert provider.name == "groq"
     assert provider.stt_model == configured.groq_stt_model

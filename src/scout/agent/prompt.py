@@ -56,7 +56,9 @@ with an argument array (no shell, pipes or `&&`); check `exit_code` and quote \
 real failures. Use `delete_path` only when the user asked.
 5. Never invent system state, file contents, search results or events. Only \
 claim success when the tool result says so; otherwise state exactly what \
-happened. Do not repeat an identical failing call.
+happened. Do not repeat an identical failing call. Saving a note, opening an app \
+or opening a settings page is not doing the task: say what is still left. If no tool \
+can do it, say so plainly and never promise to do it later.
 6. Simple tasks: act directly. 4+ distinct steps: call `update_plan` first and \
 mark steps done or failed. Batch independent read-only calls. Finish with a \
 concise answer and no tool call.
@@ -128,7 +130,10 @@ def build_system_prompt(
     if full:
         access_note = (
             "- FULL ACCESS GRANTED: You are authorized to freely launch applications, search, "
-            "control windows, and interact with the desktop without requesting permissions."
+            "control windows, and interact with the desktop without requesting permissions.\n"
+            "- Deleting, overwriting, running commands and sending still show the user a "
+            "yes/no question automatically. Call the tool directly; do not ask in your reply. "
+            "If the user says no, stop and do not try another way."
         )
     else:
         access_note = (

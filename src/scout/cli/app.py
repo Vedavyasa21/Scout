@@ -37,7 +37,6 @@ from scout.config import (
 from scout.logging import configure_logging
 from scout.providers import ModelProvider, ProviderError, Turn, UserTurn, create_provider
 from scout.security.audit import AuditLedger
-from scout.security.policy import AllowAllApprover
 from scout.tools import build_registry
 from scout.voice import VoiceError, record_wav
 from scout.voice.service import speak_reply, stop_speaking, transcribe_recording
@@ -119,12 +118,10 @@ def _build_agent(settings: Settings, hooks: AgentHooks) -> tuple[Agent, ModelPro
     if settings.full_access:
         console.print(
             "[bold yellow]Warning:[/bold yellow] full access is enabled by configuration; "
-            "WRITE/EXECUTE/HIGH_RISK tools run without confirmation. "
+            "only deleting, overwriting, running commands and sending still ask. "
             "Set SCOUT_FULL_ACCESS=false to restore approvals.\n"
         )
-    approver = (
-        AllowAllApprover() if getattr(settings, "full_access", False) else RichApprover(console)
-    )
+    approver = RichApprover(console)  # the policy decides what still asks with full access
     agent = Agent(
         provider=provider,
         registry=registry,
@@ -292,7 +289,7 @@ def status() -> None:
     table.add_row("step limit", str(settings.max_tool_steps))
     table.add_row(
         "full access",
-        "[red]enabled (approvals bypassed)[/red]"
+        "[red]enabled (only risky actions ask)[/red]"
         if settings.full_access
         else "[green]prompted[/green]",
     )
@@ -852,7 +849,7 @@ def interactive() -> None:
                 close_fds=True,
             )
             access_line = (
-                "Full access active (tools run without confirmation prompts)"
+                "Full access active (only deleting, running commands and sending ask first)"
                 if settings.full_access
                 else "Approvals enabled (WRITE/EXECUTE actions ask first)"
             )

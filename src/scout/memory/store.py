@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS exchanges (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_exchanges_session ON exchanges(session_id, id);
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    due_at TEXT NOT NULL
+);
 """
 
 
@@ -203,6 +208,30 @@ class MemoryStore:
                 (max(0, limit),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # --------------------------------------------------------------- reminders
+
+    def add_reminder(self, text: str, due: datetime) -> dict[str, Any]:
+        """`due` in UTC, so stored times sort and compare as text."""
+        stamp = due.isoformat(timespec="seconds")
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO reminders (text, due_at) VALUES (?, ?)", (text[:300], stamp)
+            )
+            return {"id": int(cursor.lastrowid or 0), "text": text[:300], "due_at": stamp}
+
+    def reminders(self, *, due_only: bool = False) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, text, due_at FROM reminders WHERE due_at <= ? ORDER BY due_at",
+                (_now() if due_only else "9999",),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_reminder(self, reminder_id: int) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM reminders WHERE id = ?", (int(reminder_id),))
+            return cursor.rowcount > 0
 
     # ------------------------------------------------------------ conversation
 

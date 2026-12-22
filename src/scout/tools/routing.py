@@ -36,6 +36,7 @@ CATEGORY_DESCRIPTIONS: dict[str, str] = {
     "media": "Generating images from a prompt.",
     "memory": "Saving and recalling durable notes and past conversations.",
     "planning": "Declaring and updating a short task plan.",
+    "reminders": "Setting, listing and cancelling reminders, timers and alarms.",
     "routing": "Loading another tool category (this dispatcher).",
     "skills": "Listing and reading reusable markdown playbooks.",
     "system": "OS, CPU/memory/disk/network, battery and process inspection.",
@@ -61,6 +62,7 @@ _HINTS: dict[str, re.Pattern[str]] = {
         "communication": r"whatsapp",
         "system": r"battery|cpu|ram|memory|disk|storage|process\w*|network|ip",
         "memory": r"remember|recall|forget|last time|earlier|yesterday",
+        "reminders": r"remind(?:ers?)?|timers?|alarms?|wake me",
         "media": r"(?:generate|draw|create|make) (?:an? |the )?(?:image|picture|logo|photo)",
         "web": r"search|google|weather|news|latest|who|website|site|look up|find out|prices?",
     }.items()

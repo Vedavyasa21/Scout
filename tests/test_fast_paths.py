@@ -334,3 +334,14 @@ def test_every_default_wake_phrase_has_two_words() -> None:
     from scout.config import DEFAULT_WAKE_WORDS
 
     assert all(len(phrase.split()) >= 2 for phrase in DEFAULT_WAKE_WORDS)
+
+
+def test_yes_or_no_needs_a_clear_answer() -> None:
+    from scout.voice import yes_or_no
+
+    for text in ("Yes.", "yes please", "Yeah, do it", "Go ahead."):
+        assert yes_or_no(text) is True, text
+    for text in ("No.", "Nope", "no thanks", "Don't do it"):
+        assert yes_or_no(text) is False, text
+    for text in ("yes that video was great", "no one knows", "okay", "sure", "thank you", ""):
+        assert yes_or_no(text) is None, text

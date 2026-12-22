@@ -448,3 +448,67 @@ def test_conversation_queues_tasks_said_while_busy_and_runs_them_next(qt_app) ->
     running[0] = True
     ScoutOverlayWindow._on_utterance_text(stub, "stop")  # clears the queue, stops the task
     assert stub._task_queue == [] and started[-1] == "STOPPED"
+
+
+def test_a_spoken_answer_decides_an_open_question(qt_app, settings) -> None:
+    from PyQt6.QtCore import QTimer
+
+    from scout.security.permissions import PermissionLevel
+    from scout.security.policy import ApprovalDecision, ApprovalRequest
+
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    mic: list[str] = []
+    window.wake_listener = SimpleNamespace(
+        start=lambda: None, stop=lambda: None, resume=lambda: None, pause=lambda: None,
+        start_conversation=lambda *_a: mic.append("open"),
+        end_conversation=lambda: mic.append("closed"),
+        expect_answer=lambda _on: None, continuous=True, available=True, status="ok",
+    )  # fmt: skip
+    request = ApprovalRequest(
+        tool="delete_path", permission=PermissionLevel.HIGH_RISK,
+        arguments={"path": "<b>a.txt</b>"}, description="d", risky=True,
+    )  # fmt: skip
+
+    def ask(action) -> ApprovalDecision:
+        window.approver._answered.clear()
+        labels: list[str] = []
+
+        def act() -> None:
+            labels.extend(b.text() for b in window._approval_box.buttons())
+            action()
+
+        QTimer.singleShot(30, act)
+        QTimer.singleShot(3000, window._close_approval)  # never hang the suite
+        window._on_approval_requested(request)
+        assert "Yes, for this session" not in labels and window._approval_box is None
+        return window.approver._decision
+
+    say = window._on_spoken_answer
+    assert ask(lambda: say("Yes.", window._approval_id)) is ApprovalDecision.ALLOW_ONCE
+    assert ask(lambda: say("No.", window._approval_id)) is ApprovalDecision.DENY
+    assert mic == ["open", "closed"] * 2  # a typed task only borrows the microphone
+
+    def stale() -> None:
+        say("Yes.", window._approval_id - 1)  # meant for an earlier question
+        assert window._approval_box is not None
+        window._on_utterance_text("yes that video was great")
+        assert window._approval_box is not None
+        window.dismiss()
+
+    assert ask(stale) is ApprovalDecision.DENY
+
+    # Speech that began before the question appeared is not tied to it.
+    heard: list[int] = []
+    window._transcribe_utterance = lambda _pcm, question=0: heard.append(question)
+    window._approval_open, window._approval_since = True, time.monotonic()
+    window._on_utterance_audio(b"\0" * 32000)
+    window._approval_since -= 5
+    window._on_utterance_audio(b"\0" * 32000)
+    deadline = time.monotonic() + 2
+    while len(heard) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sorted(heard) == [0, window._approval_id]
+    window._approval_open = False
+    window.close()

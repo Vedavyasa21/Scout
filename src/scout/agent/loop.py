@@ -18,6 +18,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
 
 from scout.agent.fastpath import try_fast_path
 from scout.agent.models import AgentHooks, AgentResult, StepRecord
@@ -40,8 +41,10 @@ from scout.providers import (
 )
 from scout.security.audit import AuditLedger
 from scout.security.permissions import PermissionLevel
+from scout.security.policy import PermissionDecision
 from scout.skills import SkillRegistry
 from scout.tools import Approver, ToolContext, ToolRegistry, ToolResult
+from scout.tools.base import is_risky
 from scout.tools.routing import CategoryRouting, likely_categories
 
 logger = get_logger("agent")
@@ -197,7 +200,9 @@ class Agent:
                 )
             except Exception as exc:  # recall is best-effort
                 logger.warning("memory recall failed: %s", exc)
-        run_prompt = f"{self.system_prompt}\n\n{memory_note}" if memory_note else self.system_prompt
+        run_prompt = f"{self.system_prompt}\n\nNow: {datetime.now():%A %Y-%m-%d %H:%M}"
+        if memory_note:
+            run_prompt += f"\n\n{memory_note}"
 
         def emit(event_type: EventType, **data: object) -> None:
             if events is not None:
@@ -436,7 +441,7 @@ class Agent:
                         )
                         continue
 
-                    approval_needed, permission = self._approval_info(call.name)
+                    approval_needed, permission = self._approval_info(call.name, call.arguments)
                     if approval_needed:
                         emit(
                             EventType.APPROVAL_REQUIRED,
@@ -653,7 +658,7 @@ class Agent:
                 return False
         return True
 
-    def _approval_info(self, name: str) -> tuple[bool, str]:
+    def _approval_info(self, name: str, arguments: dict) -> tuple[bool, str]:
         """Report whether a tool will need the human gate (notification only).
 
         The registry still makes the real decision; this only lets a consumer
@@ -662,4 +667,5 @@ class Agent:
         if name not in self.registry:
             return False, ""
         tool = self.registry.get(name)
-        return self.registry.policy.requires_approval(tool), tool.permission.value
+        decision = self.registry.policy.evaluate(tool, risky=is_risky(name, arguments or {}))
+        return decision is PermissionDecision.ASK, tool.permission.value

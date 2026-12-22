@@ -114,8 +114,8 @@ class Settings(BaseSettings):
     full_access: bool = Field(
         default=False,
         description=(
-            "When true, bypasses manual tool approval checks. Disabled by default; "
-            "enable only for fully trusted, non-interactive automation."
+            "When true, only risky actions (delete, overwrite, run, send) ask first. "
+            "Disabled by default."
         ),
     )
     # Hard-deny wins over full access; auto-approve skips the prompt only.
