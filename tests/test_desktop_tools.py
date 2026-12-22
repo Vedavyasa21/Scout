@@ -208,6 +208,7 @@ def test_search_web_opens_browser(settings, monkeypatch) -> None:
 
 def test_launch_app_falls_back_to_store_apps(settings, monkeypatch) -> None:
     monkeypatch.setattr(desktop, "find_shortcuts", lambda _query: [])
+    monkeypatch.setattr(desktop, "_find_shortcuts_by_tokens", lambda _query: [])
     monkeypatch.setattr(
         desktop,
         "find_start_apps",

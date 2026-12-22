@@ -192,8 +192,6 @@ def test_stop_words_and_noise_tags_are_not_tasks() -> None:
 def test_wake_listener_stop_stops_its_engine_and_closes_the_mic(monkeypatch) -> None:
     import time
 
-    import sounddevice as sd
-
     from scout.voice import wake
     from scout.voice.vosk_wake import VoskWakeDetector
 
@@ -208,7 +206,6 @@ def test_wake_listener_stop_stops_its_engine_and_closes_the_mic(monkeypatch) -> 
             closed.append(True)
             return False
 
-    monkeypatch.setattr(sd, "RawInputStream", FakeStream)
     monkeypatch.setattr(VoskWakeDetector, "available", lambda self: True)
     monkeypatch.setattr(VoskWakeDetector, "_run", lambda self: _fake_loop(self, FakeStream))
 
