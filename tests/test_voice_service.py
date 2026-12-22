@@ -193,3 +193,40 @@ def test_speech_falls_back_when_groq_is_rate_limited(settings) -> None:
     with pytest.raises(NoSpeechError):
         service.transcribe_recording(configured, silent, RECORDING)
     assert limited.calls == 1
+
+
+def test_offline_model_takes_over_when_the_cloud_cannot(monkeypatch, settings) -> None:
+    from types import SimpleNamespace
+
+    from scout.providers.groq import NoSpeechError
+    from scout.voice import vosk_wake
+
+    monkeypatch.setattr(vosk_wake, "transcribe_local", lambda _wav: "open notepad")
+
+    class Failing(FakeModel):
+        error: Exception = ProviderError("Groq returned HTTP 429")
+
+        def transcribe_audio(self, data: bytes, *, mime_type: str = "audio/wav") -> str:
+            self.calls += 1
+            raise self.error
+
+    model = Failing()
+    assert service.transcribe_recording(settings, model, RECORDING) == "open notepad"
+    model.error = NoSpeechError("silence")  # the cloud listened: nothing was said
+    with pytest.raises(NoSpeechError):
+        service.transcribe_recording(settings, model, RECORDING)
+
+    offline = FakeModel()
+    offline.monitor = SimpleNamespace(is_online=lambda: False)
+    assert service.transcribe_recording(settings, offline, RECORDING) == "open notepad"
+    private = settings.model_copy(update={"stt_provider": "local"})
+    assert service.transcribe_recording(private, FakeModel(), RECORDING) == "open notepad"
+    assert offline.calls == 0
+
+    def missing(_wav: bytes) -> str:
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(vosk_wake, "transcribe_local", missing)
+    model.error = ProviderError("Groq returned HTTP 429")
+    with pytest.raises(ProviderError, match="429"):
+        service.transcribe_recording(settings, model, RECORDING)

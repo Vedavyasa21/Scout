@@ -155,6 +155,12 @@ def _check_transcription(settings: Settings) -> Check:
     """Report which engine will turn speech into text."""
     if settings.voice_api_url.strip():
         return Check("Transcription", OK, "the configured voice API")
+    if settings.stt_provider == "local":
+        from scout.voice.vosk_wake import default_model_dir
+
+        if not default_model_dir().is_dir():
+            return Check("Transcription", WARN, "local model missing; run `scout wake-setup`")
+        return Check("Transcription", OK, "offline Vosk model (SCOUT_STT_PROVIDER=local)")
     provider = settings.provider.strip().lower()
     if settings.stt_provider == "gemini":
         return Check("Transcription", OK, f"{provider} (SCOUT_STT_PROVIDER=gemini)")

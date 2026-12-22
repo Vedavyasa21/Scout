@@ -52,3 +52,10 @@ jobs:
           code=${PIPESTATUS[0]}
           grep -E '^(FAILED|ERROR|E  )' pytest.txt | head -9 | sed 's/^/::error::/'
           exit $code
+
+      - name: Installer works on a clean Windows machine
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call install.bat /quiet || exit /b 1
+          .venv\Scripts\scout.exe tools

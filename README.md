@@ -19,7 +19,7 @@ Scout is **not** a chatbot wrapper. Every capability is a registered tool with a
 - **Optional voice API for listening and speaking** — set `SCOUT_VOICE_API_URL` to an OpenAI-compatible speech service and Scout uses it for both transcription and TTS. If a call fails, Scout logs it and falls back to Groq/Gemini transcription and the OS voice. Routes, models and voice are configurable.
 - **Proactive monitor (opt-in)** — `SCOUT_MONITOR_KEYWORDS` watches the focused window title and, optionally, local OCR text. It scores matches deterministically, cools down repeats, skips sensitive windows, never calls a model and never uploads screen text. Alerts appear in the terminal (`scout monitor`) or the tray when the overlay is running.
 - **Gemini, Groq and Ollama providers** behind one interface. Groq is an OpenAI-compatible adapter and also provides hosted Whisper transcription, so a Gemini brain can listen through Groq without changing the agent.
-- **Flexible speech-to-text** — `SCOUT_STT_PROVIDER=auto` (default) transcribes with Groq when `SCOUT_GROQ_API_KEY` is set, falls back to Gemini if Groq fails, and uses Gemini directly when no Groq key exists. Set it to `gemini` to keep audio on the Gemini account, or `groq` to force Groq.
+- **Flexible speech-to-text** — `SCOUT_STT_PROVIDER=auto` (default) transcribes with Groq when `SCOUT_GROQ_API_KEY` is set, falls back to Gemini if Groq fails, and uses Gemini directly when no Groq key exists. Set it to `gemini` to keep audio on the Gemini account, `groq` to force Groq, or `local` to keep audio on this computer (less accurate). Without internet, Scout uses the local model by itself, so commands like "open Notepad" still work.
 - **Async, event-driven core** — each request runs as an asyncio task that emits structured events (thinking, model deltas, tool started/completed, approval required, success, error, cancelled). `Agent.run()` remains a synchronous facade for existing callers.
 - **Token streaming** — answers appear in the terminal as the model writes them; piped output and tests keep the single final panel.
 - **Cancellation and emergency stop** — a thread-safe token stops a run between model chunks and tool calls, emitting `agent_cancelled` instead of pretending the task finished. Stop is available from the overlay pill/HUD, tray, character menu, approval dialogs, and Ctrl+C in the CLI.
@@ -56,9 +56,15 @@ Scout is **not** a chatbot wrapper. Every capability is a registered tool with a
 
 ## Installation
 
+**Windows, simplest way:** install [Python 3.11+](https://www.python.org/downloads/),
+download this repository, and double-click `install.bat`. It installs Scout into its own
+`.venv`, asks for your API key, and offers the offline wake-word model and start at sign-in.
+
+**By hand:**
+
 ```bash
-git clone https://github.com/<your-username>/scout.git
-cd scout
+git clone https://github.com/Vedavyasa21/Scout.git
+cd Scout
 
 python -m venv .venv
 # Windows (cmd.exe)
@@ -132,7 +138,7 @@ scout ask "open notepad"
 | `SCOUT_GROQ_STT_MODEL` | `whisper-large-v3` | Groq transcription model |
 | `SCOUT_STT_LANGUAGE` | `en` | Language you speak to Scout; empty detects it on every request |
 | `SCOUT_GROQ_BASE_URL` | `https://api.groq.com/openai/v1` | Groq API base URL |
-| `SCOUT_STT_PROVIDER` | `auto` | Speech-to-text engine: `auto`, `groq` or `gemini` |
+| `SCOUT_STT_PROVIDER` | `auto` | Speech-to-text engine: `auto`, `groq`, `gemini` or `local` |
 | `SCOUT_API_KEY` | — | Gemini API key (not needed for Groq or local-only Ollama) |
 | `SCOUT_MODEL` | `gemini-3.5-flash-lite` | Model name (function calling; audio input for voice) |
 | `SCOUT_FALLBACK_PROVIDER` | — | Set to `ollama` to enable the offline fallback |
@@ -147,7 +153,7 @@ scout ask "open notepad"
 | `SCOUT_SKILLS_ENABLED` | `true` | Load markdown skills |
 | `SCOUT_SKILLS_DIR` | bundled `skills/` | Skills directory override |
 | `SCOUT_GOOGLE_SCRIPT_URL` | — | Apps Script web app URL (`https://` only) |
-| `SCOUT_GOOGLE_SCRIPT_TOKEN` | — | Optional shared secret for the bridge |
+| `SCOUT_GOOGLE_SCRIPT_TOKEN` | — | Shared secret for the bridge (required by the script) |
 | `SCOUT_SHELL_ALLOWED_COMMANDS` | built-in developer set | Comma-separated programs `run_command` may run; `*` allows any program on `PATH` |
 | `SCOUT_SHELL_TIMEOUT` | `120` | Default `run_command` timeout in seconds (max 600) |
 | `SCOUT_IMAGE_MODEL` | `gemini-2.5-flash-image` | Image-capable Gemini model used by `generate_image` |
@@ -217,8 +223,8 @@ endpoint is reachable, and `scout doctor --check-api` verifies both brains.
    and the same secret into `SCOUT_GOOGLE_SCRIPT_TOKEN`.
 5. Run `scout workspace` to confirm the bridge is reachable.
 
-Set the token whenever the deployment is open to anyone: the URL itself is a
-capability, and the token is the second lock.
+The token is required: the script refuses every request until `TOKEN` is set. After
+changing the script, use Deploy → Manage deployments → Edit → New version.
 
 ### Memory and skills
 
@@ -402,7 +408,7 @@ ruff format .       # format
 - Stop is cooperative: it cancels between model chunks and before the next tool call, but a tool already running in a thread is not killed.
 - Overlay approvals are modal dialogs on the GUI thread; they time out to denial after 120 seconds.
 - Wake detection is local (Vosk small English model, Windows speech fallback); only phrases whose words are in the model's vocabulary work ("Malvi" is not, hence the "mulvey" alias). Accuracy depends on your microphone and room; check with `scout wake-test`.
-- Spoken requests are transcribed in the cloud (Groq or Gemini); offline speech-to-text is not implemented.
+- Spoken requests are transcribed in the cloud (Groq or Gemini). The offline model is less accurate, and without internet only direct commands work (open, play, search, volume); anything that needs the AI model does not.
 - Audit records redact obvious secret keys and truncate values, but they are local files: protect the data directory accordingly.
 - Screen OCR uses the installed Windows OCR language and runs through PowerShell; it is Windows-only and capped at 20,000 characters. UI automation still acts on screen coordinates rather than accessibility elements.
 - `run_command` has no shell: no pipes, redirection, `&&`, environment assignment or shell builtins, and only allowlisted programs run. Deletion is a separate, always-confirmed tool. Mouse clicks at bare screen coordinates cannot be checked for risk, so they do not ask with full access.
@@ -423,7 +429,7 @@ ruff format .       # format
 2. **Milestone 2** — approval policy and interactive confirmations ✅; secure-by-default access, overlay approval dialogs, emergency stop, audit ledger and plans/verification ✅; SQLite memory and transcript recall ✅.
 3. **Milestone 3** — filesystem writes ✅, protected command execution ✅, developer/Git tools ✅.
 4. **Milestone 4** — web search and page reading ✅, image generation ✅, browser automation ✅; document processing still to come.
-5. **Milestone 5** — voice input and floating icon ✅; local spoken replies ✅; offline wake word and hands-free conversation mode ✅; local speech-to-text and spoken approvals still to come.
+5. **Milestone 5** — voice input and floating icon ✅; local spoken replies ✅; offline wake word and hands-free conversation mode ✅; offline speech-to-text and spoken approvals ✅.
 6. **Upgrade Phase 1** — async event pipeline, streaming, cancellation, regression fixes ✅.
 7. **Upgrade Phase 2** — secure defaults, permission manager, planner/verifier, audit ledger, overlay token streaming, credential storage and privacy controls ✅.
 8. **Upgrade Phase 3** — active-window/screen-region perception, local OCR and privacy masks ✅.

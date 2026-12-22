@@ -245,7 +245,7 @@ class Settings(BaseSettings):
     @classmethod
     def _check_stt_provider(cls, value: str) -> str:
         provider = value.strip().lower()
-        allowed = {"auto", "groq", "gemini"}
+        allowed = {"auto", "groq", "gemini", "local"}
         if provider not in allowed:
             raise ValueError(f"stt_provider must be one of {sorted(allowed)}")
         return provider

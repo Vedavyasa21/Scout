@@ -8,6 +8,7 @@ outage never leaves the assistant mute or deaf.
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 
 from scout.logging import get_logger
@@ -69,8 +70,41 @@ def transcribe_recording(
 
     Order: the optional voice API, then Groq Whisper when configured, then the
     primary provider (Gemini). A failure at either cloud step falls through to
-    the next one instead of failing the request.
+    the next one instead of failing the request. The last resort is the offline
+    model that also hears the wake phrase; SCOUT_STT_PROVIDER=local uses only that.
     """
+    if settings.stt_provider == "local":
+        return _transcribe_offline(recording)
+    monitor = getattr(provider, "monitor", None)
+    if monitor is not None and not monitor.is_online():
+        with contextlib.suppress(VoiceError):  # no model: let the cloud explain itself
+            return _transcribe_offline(recording)
+    try:
+        return _transcribe_cloud(settings, provider, recording)
+    except NoSpeechError:
+        raise
+    except ProviderError as exc:
+        try:
+            text = _transcribe_offline(recording)
+        except VoiceError:
+            raise exc from None  # the cloud failure is the useful one
+        logger.warning("cloud transcription failed, used the offline model: %s", exc)
+        return text
+
+
+def _transcribe_offline(recording: Recording) -> str:
+    from scout.voice.vosk_wake import transcribe_local
+
+    try:
+        text = transcribe_local(recording.wav)
+    except Exception as exc:
+        raise VoiceError(f"Offline speech needs `scout wake-setup`: {exc}") from exc
+    if not text:
+        raise NoSpeechError("No speech was detected in the recording.")
+    return text
+
+
+def _transcribe_cloud(settings: Settings, provider: ModelProvider, recording: Recording) -> str:
     cloud = None
     try:
         cloud = voice_provider_from_settings(settings)

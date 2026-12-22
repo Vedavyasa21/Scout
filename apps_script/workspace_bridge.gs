@@ -6,9 +6,10 @@
  * Google session; the shared TOKEN below is what protects it. Paste the
  * deployment URL into Scout as SCOUT_GOOGLE_SCRIPT_URL.
  *
- * Shared secret: strongly recommended. Set TOKEN below and the same value in
+ * Shared secret: required. Set TOKEN below and the same value in
  * SCOUT_GOOGLE_SCRIPT_TOKEN. The token is sent in the JSON body, never logged.
- * Without it, anyone holding the deployment URL can send mail as you.
+ * The script refuses every request while TOKEN is empty, because otherwise anyone
+ * holding the deployment URL could read and send mail as you.
  */
 
 var TOKEN = '';
@@ -16,7 +17,10 @@ var TOKEN = '';
 function doPost(e) {
   try {
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (TOKEN && body.token !== TOKEN) {
+    if (!TOKEN) {
+      return json({ ok: false, error: 'Set TOKEN in the Apps Script, then deploy a new version' });
+    }
+    if (body.token !== TOKEN) {
       return json({ ok: false, error: 'Unauthorized' });
     }
     var action = body.action;
@@ -49,6 +53,12 @@ function json(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+// Local time with its offset: Scout reads these out, and UTC would be the wrong hour.
+function localTime(date) {
+  return Utilities.formatDate(
+    date, CalendarApp.getDefaultCalendar().getTimeZone(), "yyyy-MM-dd'T'HH:mm:ssXXX");
+}
+
 function limit(value, fallback, max) {
   var n = parseInt(value, 10);
   if (!n || n < 1) n = fallback;
@@ -67,7 +77,7 @@ function gmailSearch(query, maxResults) {
       thread_id: thread.getId(),
       subject: last.getSubject(),
       from: last.getFrom(),
-      date: last.getDate().toISOString(),
+      date: localTime(last.getDate()),
       snippet: last.getPlainBody().slice(0, 300),
       unread: thread.isUnread(),
       labels: thread.getLabels().map(function (label) { return label.getName(); })
@@ -93,8 +103,9 @@ function calendarList(days, maxResults) {
     return {
       id: event.getId(),
       title: event.getTitle(),
-      start: event.getStartTime().toISOString(),
-      end: event.getEndTime().toISOString(),
+      start: localTime(event.getStartTime()),
+      end: localTime(event.getEndTime()),
+      all_day: event.isAllDayEvent(),
       location: event.getLocation(),
       description: event.getDescription().slice(0, 1000)
     };
@@ -116,8 +127,8 @@ function calendarCreate(title, start, end, description) {
     created: true,
     id: event.getId(),
     title: event.getTitle(),
-    start: event.getStartTime().toISOString(),
-    end: event.getEndTime().toISOString()
+    start: localTime(event.getStartTime()),
+    end: localTime(event.getEndTime())
   };
 }
 
@@ -162,13 +173,12 @@ function sheetsRead(spreadsheetId, rangeText) {
   var spreadsheet = SpreadsheetApp.openById(spreadsheetId);
   var text = String(rangeText || 'Sheet1');
   var parts = text.split('!');
-  var sheet = parts.length > 1
-    ? spreadsheet.getSheetByName(parts[0])
-    : spreadsheet.getSheets()[0];
+  var named = spreadsheet.getSheetByName(parts[0]);
+  var sheet = parts.length > 1 ? named : named || spreadsheet.getSheets()[0];
   if (!sheet) throw new Error('Sheet not found: ' + parts[0]);
   var a1 = parts.length > 1
     ? parts[1]
-    : (/^[A-Za-z]+[0-9]/.test(text) || text.indexOf(':') >= 0 ? text : 'A1:Z100');
+    : (!named && (/^[A-Za-z]{1,3}[0-9]+$/.test(text) || text.indexOf(':') >= 0) ? text : 'A1:Z100');
   var range = sheet.getRange(a1);
   return {
     spreadsheet_id: spreadsheetId,

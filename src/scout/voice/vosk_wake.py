@@ -10,12 +10,16 @@ contention with the recorder or the Windows speech engine.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import queue
 import re
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
+import wave
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -73,6 +77,38 @@ def download_model(
         bundle.extractall(target.parent)
     archive.unlink(missing_ok=True)
     return target
+
+
+def _dictate() -> None:
+    """Child process of transcribe_local: WAV on stdin, JSON on stdout."""
+    from vosk import KaldiRecognizer, Model, SetLogLevel
+
+    SetLogLevel(-1)
+    with wave.open(io.BytesIO(sys.stdin.buffer.read())) as clip:
+        recognizer = KaldiRecognizer(Model(str(default_model_dir())), clip.getframerate())
+        recognizer.AcceptWaveform(clip.readframes(clip.getnframes()))
+    sys.stdout.write(recognizer.FinalResult())
+
+
+def transcribe_local(wav: bytes) -> str:
+    """Speech-to-text on this computer: less accurate than Whisper, but works offline.
+
+    Runs in its own process because Vosk 0.3.45 can crash while recognisers are being
+    created, and a native crash here would close Scout.
+    """
+    if not default_model_dir().is_dir():
+        raise RuntimeError("the offline speech model is not installed")
+    done = subprocess.run(
+        [sys.executable, "-c", "from scout.voice.vosk_wake import _dictate; _dictate()"],
+        input=wav,
+        capture_output=True,
+        timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if done.returncode:
+        raise RuntimeError(f"the offline speech engine stopped (code {done.returncode})")
+    text = json.loads(done.stdout)["text"]
+    return "" if text in {"the", "huh", "uh", "a"} else text  # what it writes for noise
 
 
 def normalise(phrase: str) -> str:
@@ -237,6 +273,8 @@ class VoskWakeDetector:
         import sounddevice as sd
         from vosk import KaldiRecognizer
 
+        # shortcut: "they scouted" still wakes Scout. Adding ordinary words here stops most
+        # of that but can crash Vosk 0.3.45; retry with a newer Vosk.
         grammar = json.dumps([*sorted(self.wake_words), "[unk]"])
         recognizer = KaldiRecognizer(model, SAMPLERATE, grammar)
         recognizer.SetWords(True)
