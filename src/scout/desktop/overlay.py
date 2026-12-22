@@ -1125,8 +1125,8 @@ class ScoutOverlayWindow(QWidget):
         self._on_proactive_alert("Reminder", row["text"])
 
     def _reminder_seen(self, reminder_id: int) -> None:
+        self._ringing.pop(reminder_id)[0].deleteLater()  # first: if deleting fails, it rings again
         self.agent.memory.delete_reminder(reminder_id)
-        self._ringing.pop(reminder_id)[0].deleteLater()
 
     def _on_proactive_alert(self, title: str, text: str) -> None:
         """Show a monitor alert in the tray and speak it when enabled."""

@@ -273,8 +273,9 @@ class VoskWakeDetector:
         import sounddevice as sd
         from vosk import KaldiRecognizer
 
-        # shortcut: "they scouted" still wakes Scout. Adding ordinary words here stops most
-        # of that but can crash Vosk 0.3.45; retry with a newer Vosk.
+        # shortcut: sound-alikes ("they scouted", "hey mom", "hey can you") still wake Scout.
+        # Adding ordinary words here stops most of them, but crashed Vosk 0.3.45 whenever
+        # recognisers were recreated; retry with a newer Vosk or one long-lived recogniser.
         grammar = json.dumps([*sorted(self.wake_words), "[unk]"])
         recognizer = KaldiRecognizer(model, SAMPLERATE, grammar)
         recognizer.SetWords(True)

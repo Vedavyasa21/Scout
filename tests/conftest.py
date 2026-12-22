@@ -6,7 +6,18 @@ from pathlib import Path
 
 import pytest
 
+from scout import config
 from scout.config import Settings
+from scout.tools import desktop
+
+
+@pytest.fixture(autouse=True)
+def _own_user_folders(tmp_path_factory, monkeypatch) -> None:
+    """Never touch the real Scout folder: a test run once switched the user's Scout on."""
+    root = tmp_path_factory.mktemp("user")
+    for name in ("user_data_path", "user_log_path", "user_config_path"):
+        monkeypatch.setattr(config, name, lambda *_a, _dir=root / name, **_k: _dir)
+    monkeypatch.setattr(desktop, "_START_APPS_FILE", root / "start_apps.json")
 
 
 @pytest.fixture
