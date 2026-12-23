@@ -17,6 +17,8 @@ _DATE_SAID = re.compile(
     rf"\b(?:tomorrow|next (?:week|month)|\d+(?:st|nd|rd|th)|{_MONTH} \d+|\d+ {_MONTH})\b",
     re.IGNORECASE,
 )
+_DURATION_SAID = re.compile(r"\b(?:second|minute|hour)s?\b", re.IGNORECASE)
+_TOMORROW_SAID = re.compile(r"(?<!after )\btomorrow\b", re.IGNORECASE)
 _REPEAT_SAID = re.compile(
     r"\b(?:(?:every|each) (?:day|morning|afternoon|evening|night|week|weekday|hour"
     rf"|{'|'.join(DAYS)})|daily|weekly|hourly)\b",
@@ -63,23 +65,36 @@ def spoken_time(due_at: str) -> str:
     return f"{datetime.fromisoformat(due_at).astimezone():%A %d %B, %H:%M}"
 
 
-def _check_against_request(args: dict[str, Any], request: str) -> None:
+def _check_against_request(
+    args: dict[str, Any], request: str, due: datetime, now: datetime
+) -> None:
     """The model sometimes drops the day or the repeat, then says it is all set."""
     if not args.get("repeat") and (said := _REPEAT_SAID.search(request)):
         raise ValueError(f"The user said '{said.group()}'. Give `repeat`, 'once' if it is not one.")
+    date, weekday = _DATE_SAID.search(request), _WEEKDAY_SAID.search(request)
     if "minutes" in args:
         if args.get("weekday"):
             raise ValueError("Give `at` with `weekday`, not `minutes`.")
+        if (said := date or weekday) and not _DURATION_SAID.search(request):
+            raise ValueError(f"The user said '{said.group()}'. Give `at`, not `minutes`.")
         return
     if args.get("weekday"):
         return
-    if said := _WEEKDAY_SAID.search(request):
-        raise ValueError(f"The user said '{said.group()}'. Give `weekday`, the day it should ring.")
-    if len(str(args["at"]).strip()) <= 5:
-        if said := _DATE_SAID.search(request):
-            raise ValueError(f"The user said '{said.group()}'. Give the full date in `at`.")
-        if args.get("repeat") == "weekly":
-            raise ValueError("Which day of the week? Give `weekday`.")
+    only_a_clock = len(str(args["at"]).strip()) <= 5
+    if date:  # a weekday next to it may belong to the text: "tomorrow ... Monday's meeting"
+        if only_a_clock:
+            raise ValueError(
+                f"The user said '{date.group()}'. Give the full date in `at`; today is {now:%Y-%m-%d}."
+            )
+        tomorrow = (now + timedelta(days=1)).date()
+        if _TOMORROW_SAID.search(request) and due.date() != tomorrow:
+            raise ValueError(f"The user said 'tomorrow', which is {tomorrow}.")
+    elif weekday:
+        raise ValueError(
+            f"The user said '{weekday.group()}'. Give `weekday`, the day it should ring."
+        )
+    elif only_a_clock and args.get("repeat") == "weekly":
+        raise ValueError("Which day of the week? Give `weekday`.")
 
 
 def set_reminder(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -89,9 +104,13 @@ def set_reminder(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         now = datetime.now().astimezone()
         due = due_time(args, now)
         repeat = str(args.get("repeat") or "")
-        _check_against_request(args, ctx.request)
+        _check_against_request(args, ctx.request, due, now)
         repeat = "" if repeat == "once" else repeat
         if day := str(args.get("weekday") or ""):
+            if DAYS[due.weekday()] != day and len(str(args["at"]).strip()) > 5:
+                raise ValueError(
+                    f"{due:%d %B} is a {due:%A}, but you said {day}. Give only HH:MM in `at`."
+                )
             while DAYS[due.weekday()] != day:
                 due = (due.replace(tzinfo=None) + timedelta(days=1)).astimezone()
         if repeat == "weekdays" and due.weekday() > 4:

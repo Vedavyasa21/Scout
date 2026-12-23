@@ -11,6 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from scout.memory import MemoryStore
@@ -99,20 +101,30 @@ def test_a_day_or_repeat_the_model_dropped_is_not_lost(settings) -> None:
 
     def ask(request: str, **args):
         found = {"text": "Send it", "at": "16:00", **args}
+        found = {key: value for key, value in found.items() if value is not None}
         return set_reminder(found, replace(plain, request=request))
 
+    tomorrow = f"{datetime.now() + timedelta(days=1):%Y-%m-%d}T16:00"
+    days = (5 - datetime.now().weekday()) % 7 + 7  # a Saturday
+    wrong = f"{datetime.now() + timedelta(days=days):%Y-%m-%d}T16:00"
     later = f"{datetime.now() + timedelta(days=9):%Y-%m-%d}T16:00"
     for request, missing, given in (
         ("on Friday at 4 pm", {}, {"weekday": "friday"}),
         ("on Friday at 4 pm", {"at": later}, {"weekday": "friday"}),  # it miscounted the date
-        ("tomorrow at 4 pm", {}, {"at": later}),
+        ("tomorrow at 4 pm", {}, {"at": tomorrow}),
+        ("tomorrow at 4 pm", {"at": later}, {"at": tomorrow}),
+        ("the day after tomorrow at 4 pm", {}, {"at": later}),
         ("on the 28th at 4 pm", {}, {"at": later}),
         ("on 3 March at 4 pm", {}, {"at": later}),
+        ("on Friday at 4 pm", {"at": None, "minutes": 90}, {"weekday": "friday"}),
+        ("on Friday at 4 pm", {"at": wrong, "weekday": "friday"}, {"weekday": "friday"}),
+        ("tomorrow to prepare for Monday's meeting", {}, {"at": tomorrow}),
+        ("in 20 minutes to read Friday's report", {}, {"at": None, "minutes": 20}),
         ("every day at 4 pm", {}, {"repeat": "daily"}),
         ("at 4 pm to read the daily news", {}, {"repeat": "once"}),
     ):
         refused = ask(request, **missing)
-        assert not refused.ok and "The user said" in refused.error, request
+        assert not refused.ok and "said" in refused.error, request
         assert ask(request, **given).ok, request
     assert ask("at 4 pm").ok
     assert [row["repeat"] for row in memory.reminders()].count("daily") == 1
@@ -144,6 +156,13 @@ def test_a_repeating_reminder_moves_on_until_stopped(settings) -> None:
     window._ringing[due][0].buttons()[0].click()
     app.processEvents()
     assert store.reminders()[0]["due_at"] > now.isoformat() and window._ringing == {}
+
+    for dismiss in (lambda box: QTest.keyClick(box, Qt.Key.Key_Escape), lambda box: box.close()):
+        store.move_reminder(due, now)
+        window._check_reminders()
+        dismiss(window._ringing[due][0])
+        app.processEvents()
+        assert store.reminders()[0]["due_at"] > now.isoformat()  # only the button ends it
 
     store.move_reminder(due, now)
     window._check_reminders()

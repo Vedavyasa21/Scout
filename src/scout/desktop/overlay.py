@@ -1113,8 +1113,9 @@ class ScoutOverlayWindow(QWidget):
         box.setIcon(QMessageBox.Icon.Information)
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(row["text"] + (f"\n\nThis was due {due:%A at %H:%M}." if late else ""))
-        box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+        ok = box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
         stop = box.addButton("Stop repeating", box.ButtonRole.RejectRole) if row["repeat"] else None
+        box.setEscapeButton(ok)  # else Esc or the X would press "Stop repeating"
         box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         # Never take the keyboard: a key typed elsewhere must not dismiss it.
         box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
