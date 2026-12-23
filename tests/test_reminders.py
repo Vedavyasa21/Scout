@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from dataclasses import replace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -13,7 +15,7 @@ from PyQt6.QtWidgets import QApplication
 
 from scout.memory import MemoryStore
 from scout.tools import ToolContext, build_registry
-from scout.tools.reminders import due_time
+from scout.tools.reminders import DAYS, due_time, next_due, set_reminder
 from scout.tools.routing import likely_categories
 
 NOW = datetime(2026, 12, 22, 16, 30, 40).astimezone()
@@ -59,6 +61,97 @@ def test_set_list_and_cancel(settings) -> None:
     assert call("cancel_reminder", id=made.data["id"]).ok
     assert not call("cancel_reminder", id=made.data["id"]).ok
     assert call("list_reminders").data["reminders"] == []
+
+
+@pytest.mark.parametrize(
+    ("repeat", "now", "expected"),
+    [
+        ("daily", "2026-12-22 08:01", "2026-12-23 08:00"),
+        ("daily", "2026-12-26 21:00", "2026-12-27 08:00"),  # missed days ring once
+        ("daily", "2026-12-22 08:00", "2026-12-23 08:00"),
+        ("weekdays", "2026-12-25 09:00", "2026-12-28 08:00"),  # Friday to Monday
+        ("weekly", "2026-12-22 08:01", "2026-12-29 08:00"),
+        ("weekly", "2027-01-05 07:59", "2027-01-05 08:00"),
+        ("hourly", "2026-12-22 11:20", "2026-12-22 12:00"),
+    ],
+)
+def test_next_due(repeat, now, expected) -> None:
+    due = datetime(2026, 12, 22, 8).astimezone()  # a Tuesday
+    ring = next_due(due.astimezone(UTC), repeat, datetime.fromisoformat(now).astimezone())
+    assert f"{ring.astimezone():%Y-%m-%d %H:%M}" == expected
+
+
+def test_every_monday_first_rings_on_a_monday(settings) -> None:
+    ctx = ToolContext.from_settings(settings, memory=MemoryStore(settings.resolved_memory_file))
+    for day in range(7):  # whatever day it is today
+        args = {"text": "Report", "at": "09:00", "repeat": "weekly", "weekday": DAYS[day]}
+        assert set_reminder(args, ctx).ok
+        due = datetime.fromisoformat(ctx.memory.reminders()[-1]["due_at"]).astimezone()
+        assert (due.weekday(), due.hour) == (day, 9) and due > datetime.now().astimezone()
+        ctx.memory.delete_reminder(ctx.memory.reminders()[-1]["id"])
+    without_a_day = set_reminder({"text": "Report", "at": "09:00", "repeat": "weekly"}, ctx)
+    assert not without_a_day.ok and "day of the week" in without_a_day.error
+
+
+def test_a_day_or_repeat_the_model_dropped_is_not_lost(settings) -> None:
+    memory = MemoryStore(settings.resolved_memory_file)
+    plain = ToolContext.from_settings(settings, memory=memory)
+
+    def ask(request: str, **args):
+        found = {"text": "Send it", "at": "16:00", **args}
+        return set_reminder(found, replace(plain, request=request))
+
+    later = f"{datetime.now() + timedelta(days=9):%Y-%m-%d}T16:00"
+    for request, missing, given in (
+        ("on Friday at 4 pm", {}, {"weekday": "friday"}),
+        ("on Friday at 4 pm", {"at": later}, {"weekday": "friday"}),  # it miscounted the date
+        ("tomorrow at 4 pm", {}, {"at": later}),
+        ("on the 28th at 4 pm", {}, {"at": later}),
+        ("on 3 March at 4 pm", {}, {"at": later}),
+        ("every day at 4 pm", {}, {"repeat": "daily"}),
+        ("at 4 pm to read the daily news", {}, {"repeat": "once"}),
+    ):
+        refused = ask(request, **missing)
+        assert not refused.ok and "The user said" in refused.error, request
+        assert ask(request, **given).ok, request
+    assert ask("at 4 pm").ok
+    assert [row["repeat"] for row in memory.reminders()].count("daily") == 1
+
+
+def test_reminders_from_an_older_scout_survive(tmp_path) -> None:
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE reminders (id INTEGER PRIMARY KEY, text TEXT NOT NULL, due_at TEXT)")
+    old.execute("INSERT INTO reminders VALUES (4, 'Old one', '2026-12-22T08:00:00+00:00')")
+    old.commit()
+    old.close()
+    for _ in range(2):  # the upgrade runs once
+        store = MemoryStore(path)
+    assert store.reminders()[0]["text"] == "Old one" and store.reminders()[0]["repeat"] == ""
+    assert store.add_reminder("New", datetime.now(UTC), "daily")["repeat"] == "daily"
+
+
+def test_a_repeating_reminder_moves_on_until_stopped(settings) -> None:
+    from scout.desktop.overlay import ScoutOverlayWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    store, now = window.agent.memory, datetime.now(UTC)
+    due = store.add_reminder("Pills", now - timedelta(minutes=1), "daily")["id"]
+    window._check_reminders()
+    window._ringing[due][0].buttons()[0].click()
+    app.processEvents()
+    assert store.reminders()[0]["due_at"] > now.isoformat() and window._ringing == {}
+
+    store.move_reminder(due, now)
+    window._check_reminders()
+    buttons = {b.text(): b for b in window._ringing[due][0].buttons()}
+    buttons["Stop repeating"].click()
+    app.processEvents()
+    assert store.reminders() == []
+    window.close()
 
 
 def test_spoken_requests_load_the_tools() -> None:

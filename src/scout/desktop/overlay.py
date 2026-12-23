@@ -26,7 +26,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from PyQt6.QtCore import (
@@ -81,6 +81,7 @@ from scout.providers import (
 from scout.providers.groq import NoSpeechError
 from scout.security.policy import ApprovalDecision, ApprovalRequest
 from scout.tools import build_registry
+from scout.tools.reminders import next_due
 from scout.voice import (
     SAMPLERATE,
     GlobalHotkeyListener,
@@ -1113,20 +1114,30 @@ class ScoutOverlayWindow(QWidget):
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(row["text"] + (f"\n\nThis was due {due:%A at %H:%M}." if late else ""))
         box.addButton("OK", QMessageBox.ButtonRole.AcceptRole)
+        stop = box.addButton("Stop repeating", box.ButtonRole.RejectRole) if row["repeat"] else None
         box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         # Never take the keyboard: a key typed elsewhere must not dismiss it.
         box.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         box.setModal(False)
-        box.finished.connect(lambda _result: self._reminder_seen(row["id"]))
+        box.finished.connect(
+            lambda _result: self._reminder_seen(
+                row, repeat=stop is None or box.clickedButton() is not stop
+            )
+        )
         self._ringing[row["id"]] = [box, 3]
         box.show()
         if self.settings.speak_replies:  # do not hear our own voice as a request
             self._speech_quiet_at = time.monotonic() + 3 + len(row["text"]) * 0.1
         self._on_proactive_alert("Reminder", row["text"])
 
-    def _reminder_seen(self, reminder_id: int) -> None:
-        self._ringing.pop(reminder_id)[0].deleteLater()  # first: if deleting fails, it rings again
-        self.agent.memory.delete_reminder(reminder_id)
+    def _reminder_seen(self, row: dict, *, repeat: bool = True) -> None:
+        self._ringing.pop(row["id"])[0].deleteLater()  # first: if saving fails, it rings again
+        if row["repeat"] and repeat:
+            now = datetime.now().astimezone()
+            due = next_due(datetime.fromisoformat(row["due_at"]), row["repeat"], now)
+            self.agent.memory.move_reminder(row["id"], due.astimezone(UTC))
+        else:
+            self.agent.memory.delete_reminder(row["id"])
 
     def _on_proactive_alert(self, title: str, text: str) -> None:
         """Show a monitor alert in the tray and speak it when enabled."""

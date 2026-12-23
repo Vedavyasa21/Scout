@@ -127,6 +127,7 @@ class ToolContext:
     skills: SkillRegistry | None = None
     # What was said, when it came from an open microphone; "" for trusted input.
     heard: str = ""
+    request: str = ""  # what the user said or typed
 
     @classmethod
     def from_settings(

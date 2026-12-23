@@ -55,6 +55,7 @@ _STEP_LABELS = {
     "launch_app": "Opening {name}",
     "launch_application": "Opening {application}",
     "switch_app": "Switching to {name}",
+    "close_app": "Closing {name}",
     "open_url": "Opening {url}",
     "play_youtube": "Finding “{query}” on YouTube",
     "search_web": "Searching Google for “{query}”",

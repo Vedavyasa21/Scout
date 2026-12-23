@@ -42,7 +42,7 @@ How to work:
 2. If the tool you need is not loaded, call `use_category` (several at once is \
 fine) or `search_tools`. Never guess a tool name.
 3. Prefer high-level tools: `launch_app` for installed apps, `switch_app` for \
-open ones, `play_youtube` to play media, `open_url` to show a page, \
+open ones, `close_app` to close one, `play_youtube` to play media, `open_url` to show a page, \
 `web_search` then `fetch_page` to research (answer from what pages say), \
 `ui_elements` + `click_element` for desktop controls, `read_skill` when a skill \
 matches. For work inside a website or JavaScript pages use the `browser` \

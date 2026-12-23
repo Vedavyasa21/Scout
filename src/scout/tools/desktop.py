@@ -289,6 +289,43 @@ def window_control(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     return _ok({"action": action, "title": _title(window)})
 
 
+def _is_app_window(window: Any, name: str, pid_cache: dict[int, str]) -> bool:
+    """Whether this is a window *of* the app. A page or file called that does not count."""
+    title, needle = _title(window), name.strip().lower()
+    if not title or title == "Program Manager" or not getattr(window, "visible", True):
+        return False  # Program Manager is the Windows desktop itself
+    app_name = re.split(r" [-–—] ", title)[-1].lower()  # "notes.txt - Notepad"
+    stem = _window_process_name(window, pid_cache).lower().removesuffix(".exe")
+    squeezed = re.sub(r"\W", "", needle)
+    return (
+        needle in (app_name, _VENDOR.sub("", app_name))
+        or squeezed in (stem, re.sub(r"\W", "", app_name))
+        or stem in _WINDOW_PROCESS_ALIASES.get(needle, ())
+    )
+
+
+def close_app(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    name = str(args["name"]).strip()
+    gw, pid_cache = _windows(), {}
+    windows = [w for w in gw.getAllWindows() if _is_app_window(w, name, pid_cache)]
+    if not windows:
+        return _fail(f"No open window belongs to an app called '{name}'. Call list_windows.")
+    if len(windows) > 1:
+        titles = "; ".join(_title(w) for w in windows[:6])
+        return _fail(f"'{name}' has {len(windows)} windows: {titles}. Ask which one to close.")
+    window, title = windows[0], _title(windows[0])
+    try:
+        window.close()
+    except Exception as exc:
+        return _fail(f"Could not close '{title}': {exc}")
+    for _ in range(20):
+        if not any(w == window and getattr(w, "visible", True) for w in gw.getAllWindows()):
+            return _ok({"closed": title, "summary": f"Closed {name}."})
+        time.sleep(0.1)
+    waiting = f"I asked {name} to close, but it is still open. It may be asking you to save."
+    return _ok({"closed": False, "title": title, "summary": waiting})
+
+
 # --------------------------------------------------------------------------- input
 
 
@@ -955,6 +992,16 @@ def _find_registry_app_path(query: str) -> Path | None:
 _VENDOR = re.compile(r"^(?:google|microsoft|mozilla|adobe) ")
 
 
+def _is_named(query: str, name: str) -> bool:
+    """True when the query starts words of the name: "tab" is not in "Database Compare"."""
+    asked, words = (re.findall(r"\w+", text.lower()) for text in (query, name))
+    joined = "".join(asked)  # "chat gpt" is ChatGPT
+    return bool(asked) and (
+        all(any(word.startswith(part) for word in words) for part in asked)
+        or any("".join(words[i:]).startswith(joined) for i in range(len(words)))
+    )
+
+
 def _pick_best_match(query: str, items: list[tuple[str, Any]]) -> tuple[str, Any] | list[str]:
     """Return a single unambiguous match or a list of candidate names."""
     needle = query.strip().lower()
@@ -981,14 +1028,15 @@ def _pick_best_match(query: str, items: list[tuple[str, Any]]) -> tuple[str, Any
     branded = [item for item in pool if _VENDOR.sub("", item[0].lower()) == needle]
     if len(branded) == 1:
         return branded[0]
-    starts = [item for item in pool if item[0].lower().startswith(needle)]
-    if len(starts) == 1:
-        return starts[0]
+    # A whole word first: "code" is Visual Studio Code, not CodeTantra.
     word_matches = [
         item for item in pool if re.search(rf"\b{re.escape(needle)}\b", item[0].lower())
     ]
     if len(word_matches) == 1:
         return word_matches[0]
+    starts = [item for item in pool if item[0].lower().startswith(needle)]
+    if len(starts) == 1:
+        return starts[0]
     return sorted({item[0] for item in pool})[:8]
 
 
@@ -996,6 +1044,7 @@ def _launch_via_shortcut_or_store(query: str) -> ToolResult | None:
     matches = find_shortcuts(query)
     if not matches:
         matches = _find_shortcuts_by_tokens(query)
+    matches = [path for path in matches if _is_named(query, path.stem)]
     if matches:
         choice = _pick_best_match(query, [(path.stem, path) for path in matches])
         if isinstance(choice, list):
@@ -1009,7 +1058,7 @@ def _launch_via_shortcut_or_store(query: str) -> ToolResult | None:
         return _ok({"application": name, "shortcut": str(chosen)})
 
     # Fall back to Windows Store / UWP apps (Calculator, Terminal, Photos, WhatsApp, etc.).
-    start_apps = find_start_apps(query)
+    start_apps = [row for row in find_start_apps(query) if _is_named(query, row["name"])]
     if start_apps:
         choice = _pick_best_match(query, [(row["name"], row["app_id"]) for row in start_apps])
         if isinstance(choice, list):
@@ -1074,10 +1123,15 @@ def launch_app(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
         if aliased is not None:
             return aliased
 
+    shorter = re.sub(r"\s+(?:desktop|app|application)$", "", query, flags=re.IGNORECASE)
+    if shorter != query and shorter.lower() not in {"the", "any", "my", "this"}:  # "Claude desktop"
+        return launch_app({"name": shorter}, _ctx)
+
     # Typos and mishearings ("whatsap", "spotifi"): retry with the closest known name.
-    known = {row["name"] for row in _all_start_apps()} | {p.stem for p in _shortcut_files()}
-    close = difflib.get_close_matches(query, sorted(known), n=2, cutoff=0.78)
-    if len(close) == 1 or (close and close[0].lower() != lowered and not _is_tie(query, close)):
+    known = {row["name"].lower() for row in _all_start_apps()}
+    known |= {path.stem.lower() for path in _shortcut_files()}
+    close = difflib.get_close_matches(lowered, sorted(known), n=2, cutoff=0.78)
+    if close and (len(close) == 1 or not _is_tie(query, close)):
         fuzzy = _launch_via_shortcut_or_store(close[0])
         if fuzzy is not None:
             return fuzzy
@@ -1641,6 +1695,16 @@ def register(registry: ToolRegistry) -> None:
             permission=PermissionLevel.READ,
             handler=active_window,
             tags=("desktop", "perception"),
+        )
+    )
+    registry.register(
+        Tool(
+            name="close_app",
+            description="Close an open application by its name, e.g. 'Notepad'. Not for tabs.",
+            parameters=_schema({"name": {"type": "string", "minLength": 1}}, ["name"]),
+            permission=PermissionLevel.EXECUTE,
+            handler=close_app,
+            tags=("desktop",),
         )
     )
     registry.register(

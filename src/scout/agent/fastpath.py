@@ -1,4 +1,4 @@
-"""Skip the model for plain one-step requests: open, play, search, volume, media keys.
+"""Skip the model for plain one-step requests: open, close, play, search, volume, reminders.
 
 A model round trip costs 3-25s; launching a known app takes well under one.
 Only unambiguous single-target commands are handled here. Anything else, or any
@@ -24,6 +24,12 @@ _OPEN = re.compile(
 # Anything that smells like a multi-step or contextual request goes to the model.
 _COMPOUND = re.compile(
     r"\b(and|then|in|on|with|for|to|from|after|before|that|which|where)\b|[,;:]", re.IGNORECASE
+)
+# Not a name: which tab, file or video is meant depends on the screen.
+_UNNAMED = re.compile(
+    r"^(?:it|this|that|these|those|them|here|there|any|some|another|all|every|everything|both)\b"
+    r"|^(?:new |a |an |first |last )?(?:tab|app|application|window|file|folder|video|link|page|one)s?$",
+    re.IGNORECASE,
 )
 _DOMAIN = re.compile(r"^(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?$", re.IGNORECASE)
 _SITES = {
@@ -64,6 +70,9 @@ _WEB_SEARCH = re.compile(
     r"|^google (.+)$|^search (?:for )?(.+?) (?:on|in) (?:google|chrome|the web|the internet)$"
     r"|^search (?:google|the web|the internet) for (.+)$",
     re.I,
+)
+_CLOSE = re.compile(
+    r"^(?:close|quit|exit) (?:the |my )?(.+?)(?: (?:app|application|window))?$", re.I
 )
 _SWITCH = re.compile(r"^(?:switch|go back|go) to (?:the |my )?(.+?)(?: window| app)?$", re.I)
 _FIXED: list[tuple[re.Pattern[str], str, dict[str, Any], str]] = [
@@ -112,6 +121,117 @@ _FIXED: list[tuple[re.Pattern[str], str, dict[str, Any], str]] = [
 ]
 
 
+_NUMBERS = {
+    word: value
+    for value, word in enumerate(
+        [
+            "zero",
+            "one",
+            "two",
+            "three",
+            "four",
+            "five",
+            "six",
+            "seven",
+            "eight",
+            "nine",
+            "ten",
+            "eleven",
+            "twelve",
+            "thirteen",
+            "fourteen",
+            "fifteen",
+            "sixteen",
+            "seventeen",
+            "eighteen",
+            "nineteen",
+        ]
+    )
+} | {
+    word: 10 * value
+    for value, word in enumerate(
+        ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"], 2
+    )
+}
+_NUM = rf"(?:\d+(?:\.\d+)?|an?|(?:{'|'.join(_NUMBERS)})(?:[ -](?:{'|'.join(_NUMBERS)}))?)"
+_PART = rf"{_NUM}[ -](?:second|minute|hour)s?"
+_DURATION = rf"half an hour|an hour and a half|{_PART}(?:(?: and)? {_PART})?"
+_CLOCK = r"\d{1,2}(?:[:.]\d\d)? ?[ap]\.?m\b\.?"
+_EVERY = r"every ?day|daily|every weekday|every hour"
+_TIMER = re.compile(
+    rf"^(?:set|start) (?:a |an )?(?:timer (?:for |of )?({_DURATION})|({_DURATION}) timer)$", re.I
+)
+_ALARM = re.compile(
+    rf"^(?:set (?:an )?alarm (?:for|at)|wake me up at) ({_CLOCK})(?: ({_EVERY}))?$", re.I
+)
+_ASK = r"(?:remind me|set a reminder)"
+_REMIND = [
+    re.compile(pattern, re.I)
+    for pattern in (
+        rf"^{_ASK} (?:to|about) (?P<text>.+?) in (?P<wait>{_DURATION})$",
+        rf"^{_ASK} in (?P<wait>{_DURATION}) (?:to|about) (?P<text>.+)$",
+        rf"^{_ASK} (?:to|about) (?P<text>.+?)(?: (?P<every>{_EVERY}))? at (?P<at>{_CLOCK})$",
+        rf"^{_ASK} (?:to|about) (?P<text>.+?) at (?P<at>{_CLOCK}) (?P<every>{_EVERY})$",
+        rf"^{_ASK} (?:(?P<every>{_EVERY}) )?at (?P<at>{_CLOCK}) (?:to|about) (?P<text>.+)$",
+    )
+]
+# A day or a second time inside the text: the model has to work out the date.
+_OTHER_DAY = re.compile(
+    r"\b(?:today|tomorrow|tonight|morning|afternoon|evening|week|weekend|month|every|daily|next"
+    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)days?|at \d|in an?|in \d)\b|\band (?:then )?"
+    r"(?:open|close|play|send|set|remind)\b",
+    re.I,
+)
+
+
+def _minutes(duration: str) -> float:
+    """ "twenty five minutes" -> 25, "1 hour 30 minutes" -> 90."""
+    text = duration.lower()
+    if text == "half an hour":
+        return 30
+    if text == "an hour and a half":
+        return 90
+    total = 0.0
+    for amount, unit in re.findall(rf"({_NUM})[ -](second|minute|hour)", text):
+        words = re.split(r"[ -]", amount)
+        value = (
+            float(amount)
+            if amount[0].isdigit()
+            else sum(1 if word in ("a", "an") else _NUMBERS[word] for word in words)
+        )
+        total += value * {"second": 1 / 60, "minute": 1, "hour": 60}[unit]
+    return total
+
+
+def _clock(text: str) -> str:
+    """ "7.30 pm" -> "19:30"; "" when there is no such time."""
+    hour, minute, half = re.match(r"(\d+)(?:[:.](\d\d))? ?([ap])", text.lower()).groups()
+    if not 1 <= int(hour) <= 12 or int(minute or 0) > 59:
+        return ""
+    return f"{int(hour) % 12 + (12 if half == 'p' else 0):02}:{minute or '00'}"
+
+
+def _plan_reminder(text: str) -> dict[str, Any] | None:
+    if match := _TIMER.match(text):
+        duration = match.group(1) or match.group(2)
+        found = {"text": f"Timer: {duration}", "wait": duration}
+    elif match := _ALARM.match(text):
+        found = {"text": "Alarm", "at": match.group(1), "every": match.group(2)}
+    else:
+        match = next((m for pattern in _REMIND if (m := pattern.match(text))), None)
+        if match is None or _OTHER_DAY.search(match["text"]):
+            return None
+        found = match.groupdict()
+    plan: dict[str, Any] = {"text": found["text"][0].upper() + found["text"][1:]}
+    if found.get("wait"):
+        plan["minutes"] = _minutes(found["wait"])
+        return plan if plan["minutes"] >= 0.05 else None
+    plan["at"] = _clock(found["at"])
+    if every := (found.get("every") or "").lower():
+        plan["repeat"] = {"every hour": "hourly", "every weekday": "weekdays"}.get(every, "daily")
+    return plan if plan["at"] else None
+
+
 @dataclass
 class FastCall:
     tool: str
@@ -131,7 +251,7 @@ def parse_open_target(message: str) -> tuple[str, str] | None:
     if not match:
         return None
     target = match.group(1).strip().strip("\"'")
-    if not target or len(target.split()) > 4:
+    if not target or len(target.split()) > 4 or _UNNAMED.match(target):
         return None
     if _DOMAIN.match(target):
         return ("url", target if target.lower().startswith("http") else f"https://{target}")
@@ -150,12 +270,19 @@ def _clean(message: str) -> str:
 def plan_fast(message: str) -> tuple[list[tuple[str, dict[str, Any]]], str] | None:
     """Return (tool attempts in order, reply) for a one-step command, else None.
 
-    The reply may contain {name} for the name the tool reports.
+    The reply may contain {name}, the name the tool reports, or {summary}, its own words.
     """
     text = _clean(message)
     for pattern, tool, arguments, reply in _FIXED:
         if pattern.match(text):
             return [(tool, arguments)], reply
+    if reminder := _plan_reminder(text):
+        return [("set_reminder", reminder)], "{summary}"
+    match = _CLOSE.match(text)
+    if match and not _UNNAMED.match(match.group(1)) and not _COMPOUND.search(match.group(1)):
+        name = match.group(1)
+        if len(name.split()) <= 3 and name.lower() not in _SITES:
+            return [("close_app", {"name": name})], "{summary}"
     match = _YT_SEARCH.match(text)
     query = next((g for g in match.groups() if g), "") if match else ""
     if query and not _CONTEXTUAL.search(query):
@@ -201,5 +328,6 @@ async def try_fast_path(
         if result.ok:
             data = result.data if isinstance(result.data, dict) else {}
             name = data.get("application") or arguments.get("name") or ""
-            return FastResult(text=reply.replace("{name}", str(name)), calls=calls)
+            text = reply.replace("{name}", str(name))
+            return FastResult(text.replace("{summary}", str(data.get("summary", ""))), calls)
     return None

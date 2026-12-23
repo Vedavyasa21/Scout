@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -71,7 +71,8 @@ CREATE INDEX IF NOT EXISTS idx_exchanges_session ON exchanges(session_id, id);
 CREATE TABLE IF NOT EXISTS reminders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     text TEXT NOT NULL,
-    due_at TEXT NOT NULL
+    due_at TEXT NOT NULL,
+    repeat TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -92,6 +93,12 @@ class MemoryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            # Databases made before repeating reminders lack this column.
+            if "repeat" not in [
+                row["name"] for row in conn.execute("PRAGMA table_info(reminders)")
+            ]:
+                with suppress(sqlite3.OperationalError):  # another Scout just added it
+                    conn.execute("ALTER TABLE reminders ADD COLUMN repeat TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -211,22 +218,35 @@ class MemoryStore:
 
     # --------------------------------------------------------------- reminders
 
-    def add_reminder(self, text: str, due: datetime) -> dict[str, Any]:
+    def add_reminder(self, text: str, due: datetime, repeat: str = "") -> dict[str, Any]:
         """`due` in UTC, so stored times sort and compare as text."""
         stamp = due.isoformat(timespec="seconds")
         with self._connect() as conn:
             cursor = conn.execute(
-                "INSERT INTO reminders (text, due_at) VALUES (?, ?)", (text[:300], stamp)
+                "INSERT INTO reminders (text, due_at, repeat) VALUES (?, ?, ?)",
+                (text[:300], stamp, repeat),
             )
-            return {"id": int(cursor.lastrowid or 0), "text": text[:300], "due_at": stamp}
+            return {
+                "id": int(cursor.lastrowid or 0),
+                "text": text[:300],
+                "due_at": stamp,
+                "repeat": repeat,
+            }
 
     def reminders(self, *, due_only: bool = False) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, text, due_at FROM reminders WHERE due_at <= ? ORDER BY due_at",
+                "SELECT id, text, due_at, repeat FROM reminders WHERE due_at <= ? ORDER BY due_at",
                 (_now() if due_only else "9999",),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def move_reminder(self, reminder_id: int, due: datetime) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE reminders SET due_at = ? WHERE id = ?",
+                (due.isoformat(timespec="seconds"), int(reminder_id)),
+            )
 
     def delete_reminder(self, reminder_id: int) -> bool:
         with self._connect() as conn:

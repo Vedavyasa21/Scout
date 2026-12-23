@@ -190,6 +190,7 @@ class Agent:
             plan=plan,
             routing=routing,
             heard=message if self.open_microphone else "",
+            request=message,
         )
         last_plan_revision = 0
         memory_note = ""

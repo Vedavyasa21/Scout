@@ -64,7 +64,8 @@ def clean_transcript(text: str) -> str:
 
 def _bare(text: str) -> str:
     s = re.sub(r"[^\w' ]", " ", clean_transcript(text).lower())
-    return _POLITE.sub("", " ".join(s.split())).strip()
+    s = re.sub(r"^(.+?)(?: \1)+$", r"\1", " ".join(s.split()))  # "close close"
+    return _POLITE.sub("", s).strip()
 
 
 # How speech-to-text spells the wake phrase.

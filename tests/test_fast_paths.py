@@ -43,6 +43,13 @@ def test_parse_open_target(text: str, expected) -> None:
         ("Open your tube and play jazz", "play_youtube", "jazz"),
         ("pause the video", "media_control", "play_pause"),
         ("switch to chrome", "switch_app", "chrome"),
+        ("Close the calculator app.", "close_app", "calculator"),
+        ("Set a timer for ten minutes.", "set_reminder", 10),
+        ("set a timer for 1 hour 30 minutes", "set_reminder", 90),
+        ("remind me to drink water in twenty five minutes", "set_reminder", "Drink water"),
+        ("Remind me to take my pills every day at 8 a.m.", "set_reminder", "daily"),
+        ("remind me at 12:15 pm to call Ravi", "set_reminder", "12:15"),
+        ("wake me up at 12 am", "set_reminder", "00:00"),
         # These depend on the screen or need several steps: the model decides.
         ("play the first video", None, None),
         ("play it on spotify", None, None),
@@ -50,6 +57,16 @@ def test_parse_open_target(text: str, expected) -> None:
         ("search for my resume", None, None),
         ("play the second one", None, None),
         ("what is twelve times twelve", None, None),
+        ("open the tab", None, None),
+        ("open them up", None, None),
+        ("close the tab", None, None),
+        ("close all windows", None, None),
+        ("close chrome and notepad", None, None),
+        ("close youtube", None, None),  # a tab, not an app
+        ("remind me to call Ravi at 7", None, None),  # morning or evening?
+        ("remind me to call Ravi tomorrow at 5 pm", None, None),
+        ("remind me to stretch in 10 minutes and open notepad", None, None),
+        ("set an alarm for 13 pm", None, None),
     ],
 )
 def test_one_step_commands_are_planned_without_the_model(text, tool, argument) -> None:

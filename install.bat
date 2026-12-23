@@ -26,7 +26,7 @@ choice /m "Download the offline speech model for Hey Scout (about 40 MB)"
 if not errorlevel 2 ".venv\Scripts\python.exe" -m scout wake-setup
 choice /m "Start Scout when you sign in to Windows"
 if not errorlevel 2 ".venv\Scripts\python.exe" -m scout autostart on
-call run_overlay.bat
+call "%~dp0run_overlay.bat"
 
 :done
 echo Scout is installed. Start it any time with run_overlay.bat

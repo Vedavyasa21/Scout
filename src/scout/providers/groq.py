@@ -200,7 +200,7 @@ STT_STAND_INS = ("whisper-large-v3", "whisper-large-v3-turbo")
 # Whisper follows the vocabulary and style of this text (224 tokens at most).
 STT_PROMPT = (
     "Hey Scout, open YouTube and play a song. Open Chrome, Notepad, WhatsApp, Spotify, "
-    "VS Code, Gmail, File Explorer or the Claude desktop app. Play the first video. "
+    "ChatGPT, Telegram, Discord, Calculator, Microsoft Edge, VS Code, Gmail, File Explorer or the Claude desktop app. Play the first video. "
     "Search Google. Close the tab. Turn the volume up. Take a screenshot."
 )
 

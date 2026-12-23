@@ -418,3 +418,44 @@ def test_switch_app_matches_process_name_and_cycles_windows(settings, monkeypatc
     res_missing = desktop.switch_app({"name": "discord"}, _context(settings))
     assert not res_missing.ok
     assert "launch_app" in (res_missing.error or "")
+
+
+def test_app_names_match_words_not_fragments(settings, monkeypatch) -> None:
+    names = ["Database Compare", "CodeTantra SEA", "Visual Studio Code", "ChatGPT", "Notepad"]
+    monkeypatch.setattr(desktop, "_shortcut_files", lambda: [Path(f"{n}.lnk") for n in names])
+    monkeypatch.setattr(desktop, "_all_start_apps", lambda: [])
+    launched: list[str] = []
+    monkeypatch.setattr(
+        desktop.os, "startfile", lambda path: launched.append(Path(path).stem), raising=False
+    )
+    monkeypatch.setattr(desktop, "_find_registry_app_path", lambda _query: None)
+    monkeypatch.setattr(desktop.shutil, "which", lambda _query: None)
+    for said in ("code", "chat gpt", "notpad", "ChatGPT desktop", "tab", "any app"):
+        desktop.launch_app({"name": said}, _context(settings))
+    assert launched == ["Visual Studio Code", "ChatGPT", "Notepad", "ChatGPT"]
+
+
+def test_close_app_closes_only_the_app_that_was_named(settings, monkeypatch) -> None:
+    class Closable(FakeWindow):
+        stays = False
+
+        def close(self) -> None:
+            self.actions.append("close")
+            self.visible = self.stays
+
+    page = Closable("Notepad tips - Google Chrome")
+    editor, draft = Closable("notes.txt - Notepad"), Closable("draft - Word")
+    draft.stays = True  # asks whether to save
+    windows = [page, editor, draft, Closable("Program Manager")]
+    monkeypatch.setattr(desktop, "_windows", lambda: FakeGw(windows))
+    monkeypatch.setattr(desktop.time, "sleep", lambda _s: None)
+
+    def close(name: str):
+        return desktop.close_app({"name": name}, _context(settings))
+
+    assert close("notepad").data["summary"] == "Closed notepad."
+    assert editor.actions == ["close"] and page.actions == []
+    assert "still open" in close("word").data["summary"]
+    assert not close("tips").ok and not close("program manager").ok
+    windows.append(Closable("Second - Google Chrome"))
+    assert not close("chrome").ok and page.actions == []  # two windows: never guess

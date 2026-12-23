@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from scout.tools.base import PermissionLevel, Tool, ToolContext, ToolRegistry, ToolResult
 
 MAX_AHEAD = timedelta(days=3660)
+DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+REPEATS = ("hourly", "daily", "weekdays", "weekly")
+_MONTH = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+_WEEKDAY_SAID = re.compile(rf"\b(?:{'|'.join(DAYS)})s?\b", re.IGNORECASE)
+_DATE_SAID = re.compile(
+    rf"\b(?:tomorrow|next (?:week|month)|\d+(?:st|nd|rd|th)|{_MONTH} \d+|\d+ {_MONTH})\b",
+    re.IGNORECASE,
+)
+_REPEAT_SAID = re.compile(
+    r"\b(?:(?:every|each) (?:day|morning|afternoon|evening|night|week|weekday|hour"
+    rf"|{'|'.join(DAYS)})|daily|weekly|hourly)\b",
+    re.IGNORECASE,
+)
 _OFF = "Reminders need SCOUT_MEMORY_ENABLED=true."
 
 
@@ -33,20 +47,62 @@ def due_time(args: dict[str, Any], now: datetime) -> datetime:
     return due
 
 
+def next_due(due: datetime, repeat: str, now: datetime) -> datetime:
+    """The first ring after `now`; missed ones are skipped. Keeps the local clock time."""
+    if repeat == "hourly":
+        return due + timedelta(hours=(now - due) // timedelta(hours=1) + 1)
+    local, step = due.astimezone().replace(tzinfo=None), 7 if repeat == "weekly" else 1
+    behind = (now.astimezone().replace(tzinfo=None) - local).days
+    local += timedelta(days=max(0, behind // step) * step)
+    while local.astimezone() <= now or (repeat == "weekdays" and local.weekday() > 4):
+        local += timedelta(days=step)
+    return local.astimezone()
+
+
 def spoken_time(due_at: str) -> str:
     return f"{datetime.fromisoformat(due_at).astimezone():%A %d %B, %H:%M}"
 
 
-# shortcut: one-time only, no "every day"; add a repeat column when that is needed.
+def _check_against_request(args: dict[str, Any], request: str) -> None:
+    """The model sometimes drops the day or the repeat, then says it is all set."""
+    if not args.get("repeat") and (said := _REPEAT_SAID.search(request)):
+        raise ValueError(f"The user said '{said.group()}'. Give `repeat`, 'once' if it is not one.")
+    if "minutes" in args:
+        if args.get("weekday"):
+            raise ValueError("Give `at` with `weekday`, not `minutes`.")
+        return
+    if args.get("weekday"):
+        return
+    if said := _WEEKDAY_SAID.search(request):
+        raise ValueError(f"The user said '{said.group()}'. Give `weekday`, the day it should ring.")
+    if len(str(args["at"]).strip()) <= 5:
+        if said := _DATE_SAID.search(request):
+            raise ValueError(f"The user said '{said.group()}'. Give the full date in `at`.")
+        if args.get("repeat") == "weekly":
+            raise ValueError("Which day of the week? Give `weekday`.")
+
+
 def set_reminder(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if ctx.memory is None:
         return ToolResult(ok=False, error=_OFF)
     try:
-        due = due_time(args, datetime.now().astimezone())
+        now = datetime.now().astimezone()
+        due = due_time(args, now)
+        repeat = str(args.get("repeat") or "")
+        _check_against_request(args, ctx.request)
+        repeat = "" if repeat == "once" else repeat
+        if day := str(args.get("weekday") or ""):
+            while DAYS[due.weekday()] != day:
+                due = (due.replace(tzinfo=None) + timedelta(days=1)).astimezone()
+        if repeat == "weekdays" and due.weekday() > 4:
+            due = next_due(due, repeat, now)
     except (ValueError, OverflowError) as exc:
         return ToolResult(ok=False, error=f"Reminder not set: {exc}")
-    row = ctx.memory.add_reminder(str(args["text"]), due.astimezone(UTC))
+    row = ctx.memory.add_reminder(str(args["text"]), due.astimezone(UTC), repeat)
     row["rings"] = spoken_time(row.pop("due_at"))
+    row["summary"] = f"I'll remind you: {row['text']}. {row['rings']}" + (
+        f", then {repeat}." if repeat else "."
+    )
     return ToolResult(ok=True, data=row)
 
 
@@ -54,7 +110,12 @@ def list_reminders(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if ctx.memory is None:
         return ToolResult(ok=False, error=_OFF)
     rows = [
-        {"id": row["id"], "text": row["text"], "rings": spoken_time(row["due_at"])}
+        {
+            "id": row["id"],
+            "text": row["text"],
+            "rings": spoken_time(row["due_at"]),
+            "repeat": row["repeat"],
+        }
         for row in ctx.memory.reminders()
     ]
     return ToolResult(ok=True, data={"reminders": rows})
@@ -73,8 +134,10 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="set_reminder",
             description=(
-                "Set a reminder, timer or alarm that rings on this laptop once. Give "
-                "`minutes` from now (0.5 is 30 seconds) or a local time `at`."
+                "Set a reminder, timer or alarm that rings on this laptop. Give `minutes` "
+                "from now (0.5 is 30 seconds) or a local time `at`, the first ring. It rings "
+                "once unless `repeat` is given; no other intervals exist, so say so if asked. "
+                "For several days, call it once per day."
             ),
             parameters={
                 "type": "object",
@@ -90,6 +153,12 @@ def register(registry: ToolRegistry) -> None:
                         "type": "string",
                         "maxLength": 40,
                         "description": "24-hour 'HH:MM' (next occurrence) or 'YYYY-MM-DDTHH:MM'.",
+                    },
+                    "repeat": {"type": "string", "enum": ["once", *REPEATS]},
+                    "weekday": {
+                        "type": "string",
+                        "enum": list(DAYS),
+                        "description": "'Friday at 4 pm' is at='16:00' and weekday='friday'.",
                     },
                 },
                 "required": ["text"],

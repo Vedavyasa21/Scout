@@ -225,3 +225,23 @@ def test_interactive_speak_and_stop_commands(patched, monkeypatch) -> None:
     assert "voiceover: on" in result.output
     assert spoken == ["Done!"]
     assert len(stopped) >= 2
+
+
+def test_init_saves_the_key_of_a_new_user(patched, monkeypatch) -> None:
+    from scout.security import credentials
+
+    saved: list[str] = []
+    monkeypatch.setattr(credentials, "save_credential", lambda key: saved.append(key) or True)
+    patched.api_key = ""
+    used: list[str] = []
+
+    class Working:
+        def verify(self) -> str:
+            return "ok"
+
+    monkeypatch.setattr(cli, "create_provider", lambda s: used.append(s.api_key) or Working())
+    result = runner.invoke(cli.app, ["init"], input="  my-new-key \n")
+    assert result.exit_code == 0 and "Your key works" in result.output
+    assert saved == used == ["my-new-key"] and "my-new-key" not in result.output
+    assert runner.invoke(cli.app, ["init"], input="\n").exit_code == 1  # nothing entered
+    assert saved == ["my-new-key"]

@@ -57,6 +57,10 @@ _OTHER_PHRASES = (
     "hey could",
     "hey come",
     "hey scotty",
+    "hey monday",
+    "hey mommy",
+    "hey skip",
+    "hey cody",
 )
 _OTHER_WORDS = """
 a about after again all and are at away back be been before big but by call came can claimed
