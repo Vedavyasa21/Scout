@@ -42,6 +42,35 @@ MIN_ANSWER_SECONDS = 0.15  # a spoken "no" lasts about 0.25 s
 MAX_UTTERANCE_SECONDS = 25.0
 STALL_SECONDS = 4.0  # a live microphone delivers audio constantly, even silence
 
+# What the wake model may hear instead of a wake phrase. With only the wake phrases to
+# choose from, it heard "they scouted" as "hey scout" and "hey mom" as "hey mulvey".
+_OTHER_PHRASES = (
+    "talent scout",
+    "boy scout",
+    "hey buddy",
+    "they scout",
+    "hey mom",
+    "hey molly",
+    "hey cloud",
+    "hey clown",
+    "hey can",
+    "hey could",
+    "hey come",
+    "hey scotty",
+)
+_OTHER_WORDS = """
+a about after again all and are at away back be been before big but by call came can claimed
+close cloud could day did do down each everyone first for from get give go going good great
+had has have he hear here hey him his home how i if in into is it just know last let like
+listen little long look made make man many may maybe me mom more morning move moved much my
+near need new next no not now of off old on one open or other our out over people pick place
+play please put right run said same say school score scored scouted scouting see she
+should so some stop take talk tell than that the their them then there these they thing
+think this three time to today too turn two under up us very wait want was water way we
+welcome well went were what when where which who will with work would year yes yesterday you
+your
+"""
+
 
 def _refresh_audio_devices() -> None:
     """PortAudio lists devices once; re-read them so a new default mic is found."""
@@ -211,6 +240,7 @@ class VoskWakeDetector:
         self.on_line = on_line
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._recognizer = None
         # Conversation mode: every utterance goes to on_utterance(pcm), with no
         # wake phrase needed, and on_level gets the live mic level.
         self.conversation = threading.Event()
@@ -240,11 +270,18 @@ class VoskWakeDetector:
             thread.join(timeout=2.0)  # the stream closes when the loop exits
 
     def _run(self) -> None:
-        from vosk import Model, SetLogLevel
+        from vosk import KaldiRecognizer, Model, SetLogLevel
 
         SetLogLevel(-1)
         try:
-            model = Model(str(self.model_dir))
+            # Made once and kept: Vosk 0.3.45 crashes the whole process when recognisers
+            # with this many words are recreated.
+            if self._recognizer is None:
+                others = {*_OTHER_PHRASES, *_OTHER_WORDS.split()} - self.wake_words
+                grammar = json.dumps([*sorted(self.wake_words), *sorted(others), "[unk]"])
+                model = Model(str(self.model_dir))
+                self._recognizer = KaldiRecognizer(model, SAMPLERATE, grammar)
+                self._recognizer.SetWords(True)
         except Exception as exc:
             logger.warning("wake model failed to load: %s", exc)
             self.error = f"model failed to load ({exc})"
@@ -255,7 +292,7 @@ class VoskWakeDetector:
         while not self._stop.is_set():
             opened = time.monotonic()
             try:
-                self._listen(model)
+                self._listen(self._recognizer)
             except Exception as exc:
                 logger.warning("wake microphone stream failed: %s", exc)
                 self.error = f"microphone unavailable ({exc})"
@@ -268,17 +305,11 @@ class VoskWakeDetector:
             delay = min(delay * 2, 15.0)
             _refresh_audio_devices()
 
-    def _listen(self, model) -> None:  # noqa: ANN001
+    def _listen(self, recognizer) -> None:  # noqa: ANN001
         """Run one microphone stream until stop() or until it fails (raises)."""
         import sounddevice as sd
-        from vosk import KaldiRecognizer
 
-        # shortcut: sound-alikes ("they scouted", "hey mom", "hey can you") still wake Scout.
-        # Adding ordinary words here stops most of them, but crashed Vosk 0.3.45 whenever
-        # recognisers were recreated; retry with a newer Vosk or one long-lived recogniser.
-        grammar = json.dumps([*sorted(self.wake_words), "[unk]"])
-        recognizer = KaldiRecognizer(model, SAMPLERATE, grammar)
-        recognizer.SetWords(True)
+        recognizer.Reset()  # it may still hold sound from before the microphone closed
         audio: queue.Queue[bytes] = queue.Queue(maxsize=500)
 
         def callback(indata, _frames, _time, _status) -> None:  # noqa: ANN001

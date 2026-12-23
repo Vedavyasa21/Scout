@@ -263,10 +263,15 @@ def test_wake_engine_reopens_a_dead_microphone(monkeypatch) -> None:
 
     from scout.voice import vosk_wake
 
+    made: list[tuple] = []
     monkeypatch.setitem(
         sys.modules,
         "vosk",
-        types.SimpleNamespace(Model=lambda _p: object(), SetLogLevel=lambda _n: None),
+        types.SimpleNamespace(
+            Model=lambda _p: object(),
+            SetLogLevel=lambda _n: None,
+            KaldiRecognizer=lambda *a: made.append(a) or types.SimpleNamespace(SetWords=bool),
+        ),
     )
     monkeypatch.setattr(vosk_wake, "_refresh_audio_devices", lambda: None)
     detector = vosk_wake.VoskWakeDetector(lambda _p: None, ("hey scout",))
@@ -283,6 +288,8 @@ def test_wake_engine_reopens_a_dead_microphone(monkeypatch) -> None:
     monkeypatch.setattr(detector, "_listen", listen)
     detector._run()
     assert len(opened) == 3
+    detector._run()  # switched off and on again
+    assert len(made) == 1  # recreating it can crash the whole process
 
 
 def test_close_commands_leave_real_tasks_alone() -> None:
