@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -107,3 +108,38 @@ def test_bridge_parses_a_successful_payload(monkeypatch) -> None:
         apps_script.urllib.request, "urlopen", lambda *_args, **_kwargs: _FakeResponse()
     )
     assert WorkspaceBridge(URL).call("ping") == {"status": "ready"}
+
+
+def test_times_are_shown_in_this_pcs_timezone(settings, monkeypatch) -> None:
+    bridge = FakeBridge()
+    monkeypatch.setattr(
+        bridge,
+        "call",
+        lambda *_args: [{"title": "Call", "start": "2026-12-25T16:30:00Z", "end": "soon"}],
+    )
+    configured = _configure(settings, monkeypatch, bridge)
+    context = ToolContext.from_settings(configured, AllowAllApprover())
+
+    event = build_registry().execute("calendar_list", {}, context).data[0]
+
+    expected = datetime(2026, 12, 25, 16, 30, tzinfo=UTC).astimezone()
+    assert event["start"] == expected.isoformat()
+    assert event["end"] == "soon"
+
+
+def test_new_event_is_created_at_the_local_time_asked_for(settings, monkeypatch) -> None:
+    bridge = FakeBridge()
+    configured = _configure(settings, monkeypatch, bridge)
+    context = ToolContext.from_settings(configured, AllowAllApprover())
+
+    result = build_registry().execute(
+        "calendar_create",
+        {"title": "Call", "start": "2026-12-26T15:00:00", "end": "2026-12-26T16:00:00+00:00"},
+        context,
+    )
+
+    assert result.ok
+    params = bridge.calls[0][1]
+    # An offset is always sent, so the calendar's own timezone cannot move the event.
+    assert params["start"] == datetime(2026, 12, 26, 15).astimezone().isoformat()
+    assert datetime.fromisoformat(params["end"]) == datetime(2026, 12, 26, 16, tzinfo=UTC)

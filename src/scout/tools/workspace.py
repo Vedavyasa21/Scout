@@ -7,6 +7,7 @@ document requires approval, exactly like the desktop tools.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 
 from scout.integrations.google.apps_script import (
@@ -22,6 +23,18 @@ from scout.tools.base import (
 )
 
 
+def _local_time(text: Any) -> Any:
+    """An ISO time in this PC's own timezone; anything else is returned as it came.
+
+    A time without an offset is taken as local. Google's times cannot be used as
+    they come: a calendar can be set to another timezone than the user's.
+    """
+    try:
+        return datetime.fromisoformat(text).astimezone().isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return text
+
+
 def _call(ctx: ToolContext, action: str, **params: Any) -> ToolResult:
     try:
         bridge = bridge_from_settings(ctx.settings)
@@ -30,6 +43,11 @@ def _call(ctx: ToolContext, action: str, **params: Any) -> ToolResult:
         return ToolResult(ok=False, error=str(exc))
     except Exception as exc:  # defensive: never expose the deployment URL
         return ToolResult(ok=False, error=f"Google Workspace request failed: {exc}")
+    for item in result if isinstance(result, list) else [result]:
+        if isinstance(item, dict):
+            for key in ("date", "start", "end", "updated"):
+                if key in item:
+                    item[key] = _local_time(item[key])
     # Bound the payload so a large document or sheet cannot flood the model.
     encoded = json.dumps(result, ensure_ascii=False, default=str)
     if len(encoded) > 20_000:
@@ -77,8 +95,8 @@ def calendar_create(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         ctx,
         "calendar_create",
         title=args["title"],
-        start=args["start"],
-        end=args["end"],
+        start=_local_time(args["start"]),
+        end=_local_time(args["end"]),
         description=str(args.get("description", "")),
     )
 
@@ -199,8 +217,8 @@ def register(registry: ToolRegistry) -> None:
         Tool(
             name="calendar_create",
             description=(
-                "Create a Google Calendar event. Times must be ISO 8601, e.g. "
-                "'2026-11-14T09:00:00-05:00'. Requires confirmation."
+                "Create a Google Calendar event. Times are the user's local time in ISO "
+                "8601 without an offset, e.g. '2026-11-14T09:00:00'. Requires confirmation."
             ),
             parameters=_schema(
                 {
