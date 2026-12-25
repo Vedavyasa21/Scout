@@ -5,6 +5,7 @@ from __future__ import annotations
 import platform
 import socket
 import sys
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -51,9 +52,10 @@ def get_resource_usage(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     disk_path = args.get("disk_path")
     sample_seconds = float(args.get("sample_seconds", 0.3))
     try:
+        cores = psutil.cpu_percent(interval=sample_seconds, percpu=True)
         cpu = {
-            "percent_total": psutil.cpu_percent(interval=sample_seconds),
-            "percent_per_core": psutil.cpu_percent(interval=0, percpu=True),
+            "percent_total": round(sum(cores) / max(1, len(cores)), 1),
+            "percent_per_core": cores,
             "load_average": list(psutil.getloadavg()) if hasattr(psutil, "getloadavg") else None,
         }
         memory = psutil.virtual_memory()
@@ -121,18 +123,27 @@ def list_processes(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     limit = int(args.get("limit", 15))
     sort_by = args.get("sort_by", "memory")
     try:
+        fields = ["pid", "name", "memory_percent"]
+        if sort_by == "cpu":
+            # CPU use is measured between two readings; the first one is always 0.
+            for _ in psutil.process_iter(["cpu_percent"]):
+                pass
+            time.sleep(0.4)
+            fields.append("cpu_percent")
+        cores = psutil.cpu_count() or 1
         processes: list[dict[str, Any]] = []
-        for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent", "status"]):
+        for proc in psutil.process_iter(fields):
             info = proc.info
-            processes.append(
-                {
-                    "pid": info.get("pid"),
-                    "name": info.get("name") or "unknown",
-                    "cpu_percent": info.get("cpu_percent") or 0.0,
-                    "memory_percent": round(info.get("memory_percent") or 0.0, 2),
-                    "status": info.get("status"),
-                }
-            )
+            if info.get("pid") == 0:  # "System Idle Process" is the unused CPU
+                continue
+            row = {
+                "pid": info.get("pid"),
+                "name": info.get("name") or "unknown",
+                "memory_percent": round(info.get("memory_percent") or 0.0, 2),
+            }
+            if sort_by == "cpu":
+                row["cpu_percent"] = round((info.get("cpu_percent") or 0.0) / cores, 1)
+            processes.append(row)
     except Exception as exc:
         return ToolResult(ok=False, error=f"Could not list processes: {exc}")
 

@@ -25,6 +25,7 @@ from urllib.parse import quote_plus, urlparse
 
 from platformdirs import user_cache_path
 
+from scout import volume
 from scout.perception import (
     PerceptionError,
     active_window_info,
@@ -523,16 +524,59 @@ def read_screen_text(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
 
 def set_volume(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
-    gui = _gui()
     action = args["action"]
-    key = {"up": "volumeup", "down": "volumedown", "mute": "volumemute"}[action]
-    steps = args.get("steps", 1) if action != "mute" else 1
+    if action in {"set", "mute", "unmute"}:
+        if action == "set" and "level" not in args:
+            return _fail("Give `level`, 0 to 100, to set the volume.")
+        try:
+            if action == "set":
+                volume.set_level(args["level"])
+            volume.set_muted(action == "mute")
+            level, muted = volume.read()
+        except (OSError, AttributeError) as exc:  # no speakers, or not Windows
+            return _fail(f"Volume control failed: {exc}")
+        return _ok({"volume": level, "muted": muted})
+    gui = _gui()
+    key = {"up": "volumeup", "down": "volumedown"}[action]
+    steps = args.get("steps", 1)
     try:
         for _ in range(steps):
             gui.press(key)
     except Exception as exc:
         return _fail(f"Volume control failed: {exc}")
     return _ok({"action": action, "steps": steps})
+
+
+def set_brightness(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+    level, change = args.get("level"), args.get("change")
+    if (level is None) == (change is None):
+        return _fail("Give either `level` or `change`.")
+    powershell = shutil.which("powershell.exe")
+    if powershell is None:
+        return _fail("Brightness control needs Windows.")
+    wanted = str(int(level)) if level is not None else f"$now+({int(change)})"
+    script = (
+        "$ErrorActionPreference='Stop';$space='root/WMI';"
+        "$now=(Get-CimInstance -Namespace $space WmiMonitorBrightness)[0].CurrentBrightness;"
+        f"$new=[Math]::Max(0,[Math]::Min(100,{wanted}));"
+        "(Get-CimInstance -Namespace $space WmiMonitorBrightnessMethods)[0]|"
+        "Invoke-CimMethod -MethodName WmiSetBrightness "
+        "-Arguments @{Timeout=[uint32]0;Brightness=[byte]$new}|Out-Null;$new"
+    )
+    try:
+        done = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _fail(f"Brightness control failed: {exc}")
+    if done.returncode or not done.stdout.strip().isdigit():
+        return _fail("This screen does not let Windows change its brightness.")
+    return _ok({"brightness": int(done.stdout)})
 
 
 def media_control(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
@@ -1872,17 +1916,39 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         Tool(
             name="set_volume",
-            description="Turn the system volume up/down by steps, or mute it.",
+            description=(
+                "Turn the system volume up/down by steps, set it to an exact `level`, "
+                "mute it or unmute it."
+            ),
             parameters=_schema(
                 {
-                    "action": {"type": "string", "enum": ["up", "down", "mute"]},
+                    "action": {"type": "string", "enum": ["up", "down", "set", "mute", "unmute"]},
                     "steps": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "level": {"type": "integer", "minimum": 0, "maximum": 100},
                 },
                 ["action"],
             ),
             permission=PermissionLevel.LOW_RISK,
             handler=set_volume,
             tags=("desktop",),
+        )
+    )
+    registry.register(
+        Tool(
+            name="set_brightness",
+            description=(
+                "Change the laptop screen brightness. For brighter or dimmer use `change`, "
+                "such as -20; use `level` (0-100) only when the user names the exact level."
+            ),
+            parameters=_schema(
+                {
+                    "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "change": {"type": "integer", "minimum": -100, "maximum": 100},
+                }
+            ),
+            permission=PermissionLevel.LOW_RISK,
+            handler=set_brightness,
+            tags=("desktop", "screen"),
         )
     )
     registry.register(

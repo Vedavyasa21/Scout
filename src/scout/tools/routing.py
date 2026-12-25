@@ -52,13 +52,17 @@ _HINTS: dict[str, re.Pattern[str]] = {
     for name, words in {
         "desktop": (
             r"apps?|windows?|tabs?|click|press|type|scroll|play|pause|songs?|music|videos?"
-            r"|youtube|volume|sound|loud\w*|quiet\w*|mute|screen\w*|clipboard|copy|paste|close|minimi[sz]e|maximi[sz]e"
+            r"|youtube|volume|sound|bright\w*|loud\w*|quiet\w*|mute|screen\w*|clipboard|copy|paste|close|minimi[sz]e|maximi[sz]e"
             r"|switch|chrome|edge|settings|open|launch|button|wi-?fi|bluetooth|lock"
         ),
         "browser": r"book|flights?|tickets?|fill|forms?|sign up|buy|order|add to cart|prices?",
         "filesystem": r"files?|folders?|documents?|downloads?|rename|delete|move|pdf|resume",
         "developer": r"git|commit|branch|run|build|tests?|code|script|python|npm|repo\w*",
-        "workspace": r"gmail|e-?mails?|calendar|meetings?|drive|docs?|sheets?|spreadsheet",
+        "workspace": (
+            r"gmail|e-?mails?|mails?|inbox|unread|calendar|meetings?|appointments?|agenda|drive"
+            r"|docs?|sheets?|spreadsheet|my schedule|schedule an?|events? (?:today|tomorrow)"
+            r"|(?:my|any) (?:\w+ )?events?"
+        ),
         "communication": r"whatsapp",
         "system": r"battery|cpu|ram|memory|disk|storage|process\w*|network|ip",
         "memory": r"remember|recall|forget|last time|earlier|yesterday",

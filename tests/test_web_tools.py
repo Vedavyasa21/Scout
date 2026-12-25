@@ -174,3 +174,30 @@ def test_web_search_reports_unparseable_results(monkeypatch, settings) -> None:
     result = web_search({"query": "x"}, _ctx(settings))
     assert not result.ok
     assert "no parseable results" in (result.error or "").lower()
+
+
+def test_result_links_keep_their_own_escapes() -> None:
+    from urllib.parse import quote
+
+    from scout.tools.web import _clean_search_url
+
+    page = "https://example.com/wiki/C%23?q=50%25"
+    assert _clean_search_url(f"//duckduckgo.com/l/?uddg={quote(page, safe='')}") == page
+
+
+def test_a_page_wrapped_in_a_form_is_still_readable() -> None:
+    from scout.tools.web import _normalise_text
+
+    html = "<body><form><h1>Results</h1><select><option>x</option></select></form></body>"
+    assert _normalise_text(html, 100)[1] == "Results"
+
+
+def test_pages_in_older_encodings_are_readable() -> None:
+    page = '<meta charset="windows-1252"><p>caf\u00e9</p>'.encode("cp1252")
+
+    assert "caf\u00e9" in Fetched("u", "text/html", page, False).text()
+    assert (
+        "caf\u00e9"
+        in Fetched("u", "text/html", "caf\u00e9".encode("cp1252"), False, "cp1252").text()
+    )
+    assert "caf\u00e9" in Fetched("u", "text/html", "caf\u00e9".encode(), False, "no-such").text()

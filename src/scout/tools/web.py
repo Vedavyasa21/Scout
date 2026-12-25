@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 from scout.security.egress import EgressDeniedError, EgressPolicy
 from scout.security.net import UnsafeUrlError, fetch_url
@@ -83,7 +83,7 @@ class _ReadableParser(HTMLParser):
     """Reduce HTML to visible text while keeping a usable title."""
 
     SKIP_TAGS = frozenset(
-        {"script", "style", "noscript", "template", "svg", "canvas", "iframe", "form"}
+        {"script", "style", "noscript", "template", "svg", "canvas", "iframe", "select"}
     )
     BLOCK_TAGS = frozenset(
         {
@@ -160,7 +160,7 @@ def _clean_search_url(href: str) -> str:
         return href
     target = parse_qs(parsed.query).get("uddg")
     if target:
-        return unquote(target[0])
+        return target[0]  # parse_qs has already decoded it once
     return href
 
 
@@ -297,7 +297,7 @@ def fetch_page(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             ),
         )
 
-    raw = fetched.body.decode("utf-8", errors="replace")
+    raw = fetched.text()
     if content_type in {"text/html", "application/xhtml+xml"}:
         title, content, truncated = _normalise_text(raw, max_chars)
     else:

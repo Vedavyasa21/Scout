@@ -16,6 +16,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Sequence
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -40,6 +41,7 @@ logger = get_logger("providers.groq")
 DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 MAX_ERROR_BODY = 500
 MAX_RESPONSE_BYTES = 4_000_000
+MAX_LIMIT_SKIP_SECONDS = 600.0  # daily limits free up bit by bit, so look again now and then
 
 
 def _redacted(exc: Exception, api_key: str) -> str:
@@ -157,13 +159,19 @@ def _parse_arguments(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _limit_wait(detail: str) -> float | None:
+    """Seconds until a rate limit resets: "try again in 6.9s", "7m12s" or "1h2m3s"."""
+    found = re.search(r"try again in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)(ms|s)", detail)
+    if found is None:
+        return None
+    seconds = float(found.group(3)) / (1000 if found.group(4) == "ms" else 1)
+    return int(found.group(1) or 0) * 3600 + int(found.group(2) or 0) * 60 + seconds
+
+
 def _retry_delay(code: int, detail: str, attempt: int) -> float:
-    """Back-off seconds. A 429 names its own reset ("try again in 6.9s"); honour it."""
-    if code == 429:
-        found = re.search(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)", detail)
-        if found:
-            seconds = float(found.group(2)) / (1000 if found.group(3) == "ms" else 1)
-            return min(seconds + int(found.group(1) or 0) * 60 + 0.3, 25.0)
+    """Back-off seconds. A 429 names its own reset; honour it."""
+    if code == 429 and (wait := _limit_wait(detail)) is not None:
+        return min(wait + 0.3, 25.0)
     return min(2 ** (attempt - 1), 4)
 
 
@@ -242,6 +250,7 @@ class GroqProvider(ModelProvider):
         self.stt_language = stt_language
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
+        self._limited_until: dict[str, float] = {}  # model -> when its rate limit resets
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -259,20 +268,29 @@ class GroqProvider(ModelProvider):
     ) -> dict[str, Any]:
         """Run call(model, last_choice); a rate-limited or confused model hands over."""
         models = [model, *(m for m in stand_ins if m != model)] if model in stand_ins else [model]
-        for candidate in models[:-1]:
+        now = time.monotonic()
+        # A limited model only answers "wait": skip it until its limit resets.
+        ready = [m for m in models if self._limited_until.get(m, 0.0) <= now]
+        models = ready or [min(models, key=lambda m: self._limited_until[m])]
+        for candidate in models:
+            last = candidate is models[-1]
             try:
-                return call(candidate, False)
+                return call(candidate, last)
             except ProviderError as exc:
+                detail = getattr(exc, "detail", "")
+                limited = getattr(exc, "status", 0) == 429
+                if limited:
+                    wait = min(_limit_wait(detail) or 5.0, MAX_LIMIT_SKIP_SECONDS)
+                    self._limited_until[candidate] = time.monotonic() + wait
                 # A garbled tool call is the model's slip: another one usually gets it right.
-                garbled = "parse tool call arguments" in getattr(exc, "detail", "")
-                if getattr(exc, "status", 0) != 429 and not garbled:
+                if last or not (limited or "parse tool call arguments" in detail):
                     raise
                 logger.info(
                     "%s %s; using the next Groq model",
                     candidate,
-                    "wrote a broken tool call" if garbled else "is rate limited",
+                    "is rate limited" if limited else "wrote a broken tool call",
                 )
-        return call(models[-1], True)
+        raise ProviderError("No Groq model is configured.")  # pragma: no cover
 
     def _request(self, request: Request, *, wait_on_limit: bool = True) -> dict[str, Any]:
         attempts = self.max_retries + 1
@@ -311,7 +329,7 @@ class GroqProvider(ModelProvider):
                     time.sleep(min(2 ** (attempt - 1), 4))
                     continue
                 raise ProviderError(f"Could not reach Groq: {exc.reason}") from exc
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, HTTPException) as exc:  # e.g. cut off mid-reply
                 raise ProviderError(_friendly_error(exc, self._api_key)) from exc
         raise ProviderError("The Groq request failed without a response.")  # pragma: no cover
 

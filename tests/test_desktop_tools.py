@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scout.tools import PermissionLevel, ToolContext, build_registry, desktop
+from scout.tools import AllowAllApprover, PermissionLevel, ToolContext, build_registry, desktop
 
 
 class FakeGui:
@@ -459,3 +459,21 @@ def test_close_app_closes_only_the_app_that_was_named(settings, monkeypatch) -> 
     assert not close("tips").ok and not close("program manager").ok
     windows.append(Closable("Second - Google Chrome"))
     assert not close("chrome").ok and page.actions == []  # two windows: never guess
+
+
+def test_unmute_never_mutes_and_a_level_is_exact(settings, monkeypatch) -> None:
+    from scout import volume
+
+    speakers = {"level": 30, "muted": False}
+    monkeypatch.setattr(volume, "set_level", lambda level: speakers.update(level=level))
+    monkeypatch.setattr(volume, "set_muted", lambda muted: speakers.update(muted=muted))
+    monkeypatch.setattr(volume, "read", lambda: (speakers["level"], speakers["muted"]))
+    context = ToolContext.from_settings(settings, AllowAllApprover())
+
+    def say(**arguments):
+        return build_registry().execute("set_volume", arguments, context)
+
+    assert say(action="unmute").data == {"volume": 30, "muted": False}
+    assert say(action="mute").data == {"volume": 30, "muted": True}
+    assert say(action="set", level=55).data == {"volume": 55, "muted": False}
+    assert not say(action="set").ok

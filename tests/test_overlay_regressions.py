@@ -512,3 +512,17 @@ def test_a_spoken_answer_decides_an_open_question(qt_app, settings) -> None:
     assert sorted(heard) == [0, window._approval_id]
     window._approval_open = False
     window.close()
+
+
+def test_typed_requests_are_never_treated_as_overheard(qt_app, settings, monkeypatch) -> None:
+    window = ScoutOverlayWindow(
+        settings, enable_wake_word=False, enable_hotkey=False, enable_companion=False
+    )
+    monkeypatch.setattr(window.worker, "start", lambda: None)
+
+    window._start_agent_request("salam alex")
+    assert window.agent.open_microphone
+    window.input_entry.setText("salam alex")
+    window._on_entry_submit()
+    assert not window.agent.open_microphone
+    window.close()

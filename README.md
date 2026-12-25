@@ -32,7 +32,7 @@ Scout is **not** a chatbot wrapper. Every capability is a registered tool with a
 - **Git inspection** — `git_status`, `git_diff` and `git_log` read a repository inside the workspace without a shell.
 - **Web search and page reading** — `web_search` gets facts through Groq's hosted search when a Groq key is set (DuckDuckGo's HTML endpoint otherwise) and `fetch_page` returns the readable text and title of a public page. Both refuse loopback, LAN, cloud-metadata and non-80/443 addresses, re-check every redirect, and cap the response size; the egress allowlist still applies. `open_url`/`search_web` remain the opt-in path for showing a page in the browser.
 - **Image generation** — `generate_image` turns a prompt into an image with the Gemini key and saves it under Scout's data directory (`SCOUT_IMAGE_MODEL` names the image-capable model).
-- **Desktop control** — list/focus/minimize windows, type text, press hotkeys, click, scroll, take screenshots, change volume and open URLs.
+- **Desktop control** — list/focus/minimize windows, type text, press hotkeys, click, scroll, take screenshots, set the volume and screen brightness, and open URLs.
 - **Screen perception** — inspect the focused window's title, process, pid and bounds; capture the full screen or a rectangular region; read visible text with the local Windows OCR engine. Sensitive focused windows are refused and sensitive background windows are blacked out before an image is saved.
 - **Application launching** — a small allowlist for routine apps, plus any installed Start Menu app behind an explicit confirmation.
 - **Approval policy, secure by default** — `READ`/`LOW_RISK` run automatically; `WRITE`/`EXECUTE`/`HIGH_RISK` show the exact action and wait for approval. High-risk actions are asked about every time; in the terminal you type `allow`, in the overlay you click or say "yes". Non-interactive runs deny. `SCOUT_FULL_ACCESS` is opt-in, never the default. Hard denies (`SCOUT_DENIED_TOOLS`) cannot be overridden by full access, and `SCOUT_AUTO_APPROVE_TOOLS` skips prompts only for explicitly trusted tools.
@@ -141,7 +141,7 @@ scout ask "open notepad"
 | `SCOUT_STT_PROVIDER` | `auto` | Speech-to-text engine: `auto`, `groq`, `gemini` or `local` |
 | `SCOUT_API_KEY` | — | Gemini API key (not needed for Groq or local-only Ollama) |
 | `SCOUT_MODEL` | `gemini-3.5-flash-lite` | Model name (function calling; audio input for voice) |
-| `SCOUT_FALLBACK_PROVIDER` | — | Set to `ollama` to enable the offline fallback |
+| `SCOUT_FALLBACK_PROVIDER` | — | `ollama` for an offline fallback, or `gemini`/`groq` as a cloud backup |
 | `SCOUT_OLLAMA_URL` | `http://localhost:11434` | Local Ollama endpoint |
 | `SCOUT_OLLAMA_MODEL` | first installed | Model already pulled locally; empty auto-selects from `ollama list` (Scout never downloads models) |
 | `SCOUT_CONNECTIVITY_CHECK_SECONDS` | `30` | Cache window for the connectivity probe |
@@ -408,7 +408,7 @@ ruff format .       # format
 - Stop is cooperative: it cancels between model chunks and before the next tool call, but a tool already running in a thread is not killed.
 - Overlay approvals are modal dialogs on the GUI thread; they time out to denial after 120 seconds.
 - Wake detection is local (Vosk small English model, Windows speech fallback); only phrases whose words are in the model's vocabulary work ("Malvi" is not, hence the "mulvey" alias). Accuracy depends on your microphone and room; check with `scout wake-test`.
-- Spoken requests are transcribed in the cloud (Groq or Gemini). The offline model is less accurate, and without internet only direct commands work (open or close an app, play, search, volume, timers and plainly worded reminders); anything that needs the AI model does not.
+- Spoken requests are transcribed in the cloud (Groq or Gemini). The offline model is less accurate, and without internet only direct commands work (open or close an app, play, search, volume, brightness, the time and date, timers and plainly worded reminders); anything that needs the AI model does not.
 - Audit records redact obvious secret keys and truncate values, but they are local files: protect the data directory accordingly.
 - Screen OCR uses the installed Windows OCR language and runs through PowerShell; it is Windows-only and capped at 20,000 characters. UI automation still acts on screen coordinates rather than accessibility elements.
 - `run_command` has no shell: no pipes, redirection, `&&`, environment assignment or shell builtins, and only allowlisted programs run. Deletion is a separate, always-confirmed tool. Mouse clicks at bare screen coordinates cannot be checked for risk, so they do not ask with full access.

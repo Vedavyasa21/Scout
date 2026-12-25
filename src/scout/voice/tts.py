@@ -19,7 +19,7 @@ MAX_SPEECH_CHARS = 1200
 MAX_ARG_CHARS = 900
 
 _SPEECH_LOCK = threading.Lock()
-_ACTIVE_PROCESS: subprocess.Popen[str] | subprocess.Popen[bytes] | None = None
+_ACTIVE_PROCESS: subprocess.Popen[bytes] | None = None
 _STOP_EVENT = threading.Event()
 
 _RE_CODE_BLOCK = re.compile(r"```[\s\S]*?```", re.MULTILINE)
@@ -93,7 +93,6 @@ def _run_cancellable(
             stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            text=input_text is not None,
             creationflags=creationflags,
         )
     except OSError:
@@ -104,8 +103,8 @@ def _run_cancellable(
 
     try:
         if input_text is not None and proc.stdin is not None:
-            with contextlib.suppress(OSError, BrokenPipeError):
-                proc.stdin.write(input_text)
+            with contextlib.suppress(OSError):
+                proc.stdin.write(input_text.encode("utf-8"))
                 proc.stdin.close()
 
         deadline = time.monotonic() + timeout
@@ -142,7 +141,9 @@ def _speak_windows(text: str, rate: int, voice: str = "") -> bool:
         )
     script = (
         "$ErrorActionPreference='Stop';"
-        "$text=[Console]::In.ReadToEnd();"
+        # The console code page would garble curly quotes, rupee signs and accents.
+        "$text=[IO.StreamReader]::new([Console]::OpenStandardInput(),"
+        "[Text.Encoding]::UTF8).ReadToEnd();"
         "Add-Type -AssemblyName System.Speech;"
         "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
         f"$s.Rate={max(-10, min(10, int(rate)))};"

@@ -11,7 +11,7 @@ import pytest
 from scout.agent import Agent
 from scout.providers import ModelProvider, ProviderReply, ToolCall, Turn
 from scout.tools import AllowAllApprover, ToolContext, build_registry
-from scout.tools.routing import CategoryRouting, use_category
+from scout.tools.routing import CategoryRouting, likely_categories, use_category
 
 
 def test_registry_groups_tools_into_stable_categories() -> None:
@@ -159,3 +159,17 @@ def test_search_tools_finds_and_unlocks_matching_categories() -> None:
     assert {"browser_list_tabs", "browser_control"} <= names
     assert "desktop" in result.data["activated_categories"]
     assert "browser_control" in routing.visible_names()
+
+
+@pytest.mark.parametrize(
+    ("said", "google"),
+    [
+        ("any new mail in my inbox", True),
+        ("what's on my schedule tomorrow", True),
+        ("do I have any events today", True),
+        ("train schedule to Delhi", False),
+        ("biggest events in world history", False),
+    ],
+)
+def test_everyday_words_load_the_google_tools(said, google) -> None:
+    assert ("workspace" in likely_categories(said)) is google

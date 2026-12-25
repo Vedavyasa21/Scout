@@ -56,7 +56,7 @@ from PyQt6.QtWidgets import (
 )
 
 from scout.agent import Agent, AgentCancelled, AgentHooks
-from scout.agent.prompt import IGNORED, VOICE_NOTE, is_ignored
+from scout.agent.prompt import IGNORED, is_ignored
 from scout.config import Settings
 from scout.control import EMERGENCY_STOP
 from scout.desktop.character import ScoutCompanionWindow
@@ -315,8 +315,6 @@ class ScoutOverlayWindow(QWidget):
             ),
             approver=self.approver,
         )
-        self.agent.system_prompt += VOICE_NOTE
-        self.agent.open_microphone = True
         self.sig_agent_chunk.connect(self._on_agent_chunk, Qt.ConnectionType.QueuedConnection)
         self.sig_ui_state.connect(self._set_state, Qt.ConnectionType.QueuedConnection)
         self.sig_step.connect(
@@ -468,7 +466,7 @@ class ScoutOverlayWindow(QWidget):
         self.panel = ScoutPanel(self.card)
         self.panel.hide()
         self.panel.submitted.connect(self._on_entry_submit)
-        self.panel.example_chosen.connect(self._start_agent_request)
+        self.panel.example_chosen.connect(lambda text: self._start_agent_request(text, typed=True))
         self.panel.mic_clicked.connect(self.start_voice)
         self.panel.stop_clicked.connect(self.emergency_stop)
         self.panel.hide_clicked.connect(self.dismiss)
@@ -854,6 +852,11 @@ class ScoutOverlayWindow(QWidget):
                     self.wake_listener.resume()
                 return
             self.sig_agent_request.emit(text, epoch)
+        except NoSpeechError:  # only noise: nothing went wrong
+            if epoch == self._stop_epoch:
+                self.sig_ui_state.emit("idle", "")
+                if self.wake_listener:
+                    self.wake_listener.resume()
         except VoiceError as exc:
             if epoch == self._stop_epoch:
                 self.sig_ui_error.emit("Voice Error", str(exc))
@@ -871,13 +874,14 @@ class ScoutOverlayWindow(QWidget):
         if self.worker.isRunning():
             # Keep the text in the box instead of silently dropping it while a
             # previous run is still working.
+            self.panel.hint_lbl.setText("Still working. Press Enter again when it is done.")
             return
         if not self._command_history or self._command_history[-1] != query:
             self._command_history.append(query)
             self._command_history = self._command_history[-25:]
         self._history_index = -1
         self.input_entry.clear()
-        self._start_agent_request(query)
+        self._start_agent_request(query, typed=True)
 
     def _on_voice_request(self, text: str, epoch: int) -> None:
         """Accept a transcribed request only if Stop has not intervened."""
@@ -885,7 +889,7 @@ class ScoutOverlayWindow(QWidget):
             return
         self._start_agent_request(text)
 
-    def _start_agent_request(self, text: str) -> None:
+    def _start_agent_request(self, text: str, *, typed: bool = False) -> None:
         if self.worker.isRunning():
             return
         if self._handle_close_command(text):  # typed, or said without an open conversation
@@ -900,6 +904,8 @@ class ScoutOverlayWindow(QWidget):
         if self.view_mode == "compact":
             self.set_view_mode("expanded")
         self._set_state("thinking", "")
+        # Only speech can be overheard; what is typed is always meant for Scout.
+        self.agent.open_microphone = not typed
         self.worker.set_request(text, self.history)
         self.worker.start()
 

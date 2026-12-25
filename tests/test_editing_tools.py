@@ -218,3 +218,32 @@ def test_delete_has_high_risk_permission() -> None:
     tool = build_registry().get("delete_path")
     assert tool.permission is PermissionLevel.HIGH_RISK
     assert tool.requires_confirmation is True
+
+
+def test_windows_line_endings_survive_edits(settings, workspace) -> None:
+    context = ToolContext.from_settings(settings, AllowAllApprover())
+    registry = build_registry()
+    script = workspace / "run.bat"
+    script.write_bytes(b"@echo off\r\necho one\r\necho two\r\n")
+
+    edited = registry.execute(
+        "edit_file",
+        {"path": str(script), "old_text": "one\r\necho two", "new_text": "1\necho 2"},
+        context,
+    )
+    added = registry.execute("append_file", {"path": str(script), "content": "pause\n"}, context)
+
+    assert edited.ok and added.ok
+    assert script.read_bytes() == b"@echo off\r\necho 1\r\necho 2\r\npause\r\n"
+
+
+def test_moving_to_a_folder_puts_the_file_inside(settings, workspace) -> None:
+    context = ToolContext.from_settings(settings, AllowAllApprover())
+    (workspace / "Docs").mkdir()
+    for text in ("first", "second"):
+        (workspace / "a.txt").write_text(text)
+        arguments = {"source": str(workspace / "a.txt"), "destination": str(workspace / "Docs")}
+        result = build_registry().execute("move_path", arguments, context)
+        assert result.ok is (text == "first")  # never replaces a file unasked
+
+    assert (workspace / "Docs" / "a.txt").read_text() == "first"

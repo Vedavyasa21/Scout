@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from tests.test_async_agent import StreamProvider
 
 from scout.agent import Agent
-from scout.agent.fastpath import parse_open_target, plan_fast
+from scout.agent.fastpath import parse_open_target, plan_fast, try_fast_path
 from scout.providers import ProviderError
-from scout.tools import PermissionLevel, Tool, ToolResult, build_registry, desktop
+from scout.tools import PermissionLevel, Tool, ToolContext, ToolResult, build_registry, desktop
 from scout.voice.sapi_wake import build_script, parse_wake_line
 
 
@@ -366,3 +367,44 @@ def test_yes_or_no_needs_a_clear_answer() -> None:
         assert yes_or_no(text) is False, text
     for text in ("yes that video was great", "no one knows", "okay", "sure", "thank you", ""):
         assert yes_or_no(text) is None, text
+
+
+@pytest.mark.parametrize(
+    ("said", "tool", "arguments"),
+    [
+        ("Hey Scout, set the volume to 50%.", "set_volume", {"action": "set", "level": 50}),
+        ("volume seventy five percent", "set_volume", {"action": "set", "level": 75}),
+        ("turn the volume down to 20", "set_volume", {"action": "set", "level": 20}),
+        ("unmute", "set_volume", {"action": "unmute"}),
+        ("mute the sound", "set_volume", {"action": "mute"}),
+        ("set the brightness to max", "set_brightness", {"level": 100}),
+        ("increase the brightness", "set_brightness", {"change": 20}),
+    ],
+)
+def test_exact_levels_need_no_model(said, tool, arguments) -> None:
+    assert plan_fast(said)[0] == [(tool, arguments)]
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "increase the volume 10",
+        "set the volume to 150",
+        "what time is it in London",
+        "what is the date of the match",
+    ],
+)
+def test_unclear_levels_and_times_go_to_the_model(said) -> None:
+    assert plan_fast(said) is None
+
+
+def test_time_and_date_are_answered_at_once(settings) -> None:
+    now = datetime.now()
+    context = ToolContext.from_settings(settings)
+
+    time_said = asyncio.run(try_fast_path("Hey Scout, what time is it?", build_registry(), context))
+    date_said = asyncio.run(try_fast_path("what's the date today", build_registry(), context))
+
+    assert time_said.text.endswith(("AM.", "PM."))
+    assert not time_said.calls
+    assert f"{now:%B %Y}" in date_said.text

@@ -78,9 +78,13 @@ def _check_content(content: str) -> str | None:
     return None
 
 
-def _write_text(path: Path, content: str) -> None:
+def _line_ending(data: bytes) -> str:
+    return "\r\n" if b"\r\n" in data else "\n"
+
+
+def _write_text(path: Path, content: str, newline: str = "\n") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
+    with path.open("w", encoding="utf-8", newline=newline) as handle:
         handle.write(content)
 
 
@@ -137,11 +141,13 @@ def edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if not path.is_file():
         return ToolResult(ok=False, error=f"Not a file: {path}")
 
-    old_text = str(args["old_text"])
-    new_text = str(args.get("new_text", ""))
+    # Compare with plain newlines; the file keeps its own Windows or Unix line endings.
+    old_text = str(args["old_text"]).replace("\r\n", "\n")
+    new_text = str(args.get("new_text", "")).replace("\r\n", "\n")
     replace_all = bool(args.get("replace_all", False))
     try:
-        current = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        current = raw.decode("utf-8").replace("\r\n", "\n")
     except (OSError, UnicodeDecodeError) as exc:
         return ToolResult(ok=False, error=f"Could not read '{path}' as UTF-8 text: {exc}")
 
@@ -168,12 +174,12 @@ def edit_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if problem:
         return ToolResult(ok=False, error=problem)
     try:
-        _write_text(path, updated)
+        _write_text(path, updated, _line_ending(raw))
     except OSError as exc:
         return ToolResult(ok=False, error=f"Could not write '{path}': {exc}")
     return ToolResult(
         ok=True,
-        data={"path": str(path), "replacements": replaced, "bytes": len(updated.encode())},
+        data={"path": str(path), "replacements": replaced, "bytes": path.stat().st_size},
     )
 
 
@@ -193,8 +199,9 @@ def append_file(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return ToolResult(ok=False, error=f"Not a file: {path}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
+        newline = _line_ending(path.read_bytes()) if path.exists() else "\n"
+        with path.open("a", encoding="utf-8", newline=newline) as handle:
+            handle.write(content.replace("\r\n", "\n"))
     except OSError as exc:
         return ToolResult(ok=False, error=f"Could not append to '{path}': {exc}")
     return ToolResult(
@@ -236,6 +243,8 @@ def move_path(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             return ToolResult(ok=False, error=refusal)
     if not source.exists():
         return ToolResult(ok=False, error=f"Source does not exist: {source}")
+    if destination.is_dir() and source != destination:  # "move it to Documents" means into it
+        destination = destination / source.name
     if source == destination:
         return ToolResult(ok=False, error="Source and destination are the same path.")
     if destination.exists() and not bool(args.get("overwrite", False)):

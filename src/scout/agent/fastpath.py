@@ -1,4 +1,5 @@
-"""Skip the model for plain one-step requests: open, close, play, search, volume, reminders.
+"""Skip the model for plain one-step requests: open, close, play, search, volume,
+brightness, reminders, the time and the date.
 
 A model round trip costs 3-25s; launching a known app takes well under one.
 Only unambiguous single-target commands are handled here. Anything else, or any
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -94,10 +96,30 @@ _FIXED: list[tuple[re.Pattern[str], str, dict[str, Any], str]] = [
             "Volume down.",
         ),
         (
-            r"^(?:un)?mute(?: (?:the )?(?:volume|sound|computer|laptop))?$",
+            r"^mute(?: (?:the )?(?:volume|sound|computer|laptop))?$",
             "set_volume",
             {"action": "mute"},
-            "Toggled mute.",
+            "Muted.",
+        ),
+        (
+            r"^unmute(?: (?:the )?(?:volume|sound|computer|laptop))?$",
+            "set_volume",
+            {"action": "unmute"},
+            "Sound is on.",
+        ),
+        (
+            r"^(?:(?:turn|put) (?:the )?)?brightness up$|^turn up (?:the )?brightness$"
+            r"|^(?:increase|raise) (?:the )?(?:screen )?brightness$",
+            "set_brightness",
+            {"change": 20},
+            "Brightness {brightness}%.",
+        ),
+        (
+            r"^(?:(?:turn|put) (?:the )?)?brightness down$|^turn down (?:the )?brightness$"
+            r"|^(?:decrease|lower|reduce) (?:the )?(?:screen )?brightness$",
+            "set_brightness",
+            {"change": -20},
+            "Brightness {brightness}%.",
         ),
         (
             r"^(?:pause|resume|play|continue)(?: (?:the |this )?(?:song|music|video|it))?$",
@@ -154,6 +176,20 @@ _NUMBERS = {
     )
 }
 _NUM = rf"(?:\d+(?:\.\d+)?|an?|(?:{'|'.join(_NUMBERS)})(?:[ -](?:{'|'.join(_NUMBERS)}))?)"
+_LEVEL = re.compile(
+    # "increase the volume 10" is a step, not a level: those words need a "to".
+    r"^(?:(?:set|put|change) )?(?:the )?(?:(?:turn|increase|decrease|raise|lower|reduce) (?:the )?"
+    r"(?=.* to ))?(?:screen )?(volume|sound|brightness)(?: level)? (?:(?:up |down )?to |at )?"
+    rf"(\d{{1,3}}|max|maximum|full|half|{'|'.join(_NUMBERS)}"
+    rf"|(?:{'|'.join(_NUMBERS)})[ -](?:{'|'.join(_NUMBERS)})) ?(?:%|percent)?$",
+    re.I,
+)
+_TIME = re.compile(r"^(?:what(?:'?s| is) the time|what time is it|tell me the time)$", re.I)
+_DATE = re.compile(
+    r"^(?:what(?:'?s| is) (?:the |today'?s )date(?: today)?"
+    r"|what (?:day|date) is (?:it|today|it today))$",
+    re.I,
+)
 _PART = rf"{_NUM}[ -](?:second|minute|hour)s?"
 _DURATION = rf"half an hour|an hour and a half|{_PART}(?:(?: and)? {_PART})?"
 _CLOCK = r"\d{1,2}(?:[:.]\d\d)? ?[ap]\.?m\b\.?"
@@ -182,6 +218,14 @@ _OTHER_DAY = re.compile(
     r"(?:open|close|play|send|set|remind)\b",
     re.I,
 )
+
+
+def _level(said: str) -> int:
+    """ "50" -> 50, "seventy five" -> 75, "max" -> 100."""
+    words = {"max": 100, "maximum": 100, "full": 100, "half": 50}
+    if said.isdigit():
+        return int(said)
+    return words.get(said) or sum(_NUMBERS[word] for word in re.split(r"[ -]", said))
 
 
 def _minutes(duration: str) -> float:
@@ -270,9 +314,19 @@ def _clean(message: str) -> str:
 def plan_fast(message: str) -> tuple[list[tuple[str, dict[str, Any]]], str] | None:
     """Return (tool attempts in order, reply) for a one-step command, else None.
 
-    The reply may contain {name}, the name the tool reports, or {summary}, its own words.
+    The reply may contain {name}, the name the tool reports, {summary}, its own words, or
+    {brightness}. Without attempts the reply is the whole answer.
     """
     text = _clean(message)
+    now = datetime.now()
+    if _TIME.match(text):
+        return [], f"It's {now:%I:%M %p}.".replace(" 0", " ")
+    if _DATE.match(text):
+        return [], f"It's {now:%A}, {now.day} {now:%B %Y}."
+    if (match := _LEVEL.match(text)) and (level := _level(match.group(2).lower())) <= 100:
+        if match.group(1).lower() == "brightness":
+            return [("set_brightness", {"level": level})], f"Brightness {level}%."
+        return [("set_volume", {"action": "set", "level": level})], f"Volume {level}%."
     for pattern, tool, arguments, reply in _FIXED:
         if pattern.match(text):
             return [(tool, arguments)], reply
@@ -319,6 +373,8 @@ async def try_fast_path(
     if planned is None:
         return None
     attempts, reply = planned
+    if not attempts:
+        return FastResult(reply, [])
     calls: list[FastCall] = []
     for tool, arguments in attempts:
         if tool not in registry:
@@ -329,5 +385,7 @@ async def try_fast_path(
             data = result.data if isinstance(result.data, dict) else {}
             name = data.get("application") or arguments.get("name") or ""
             text = reply.replace("{name}", str(name))
-            return FastResult(text.replace("{summary}", str(data.get("summary", ""))), calls)
+            for key in ("summary", "brightness"):
+                text = text.replace(f"{{{key}}}", str(data.get(key, "")))
+            return FastResult(text, calls)
     return None

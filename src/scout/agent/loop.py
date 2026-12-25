@@ -23,7 +23,7 @@ from datetime import datetime
 from scout.agent.fastpath import try_fast_path
 from scout.agent.models import AgentHooks, AgentResult, StepRecord
 from scout.agent.plan import PlanTracker
-from scout.agent.prompt import build_system_prompt, is_ignored
+from scout.agent.prompt import VOICE_NOTE, build_system_prompt, is_ignored
 from scout.config import Settings
 from scout.control import EMERGENCY_STOP
 from scout.events import EventBus, EventType
@@ -53,7 +53,9 @@ logger = get_logger("agent")
 MAX_CALLS_PER_ROUND = 10
 # Stateless read-only categories whose calls in one reply may run concurrently.
 # planning/routing/browser mutate shared state and always stay sequential.
-PARALLEL_SAFE_CATEGORIES = frozenset({"web", "system", "filesystem", "memory", "skills"})
+PARALLEL_SAFE_CATEGORIES = frozenset(
+    {"web", "system", "filesystem", "memory", "skills", "workspace"}
+)
 
 
 class AgentCancelled(Exception):
@@ -115,7 +117,7 @@ class Agent:
             settings, approver, memory=self.memory, skills=self.skills
         )
         self.hooks = hooks or AgentHooks()
-        self.open_microphone = False  # the overlay sets it: requests may be overheard speech
+        self.open_microphone = False  # the overlay sets it: this request may be overheard speech
         self.session_id = uuid.uuid4().hex[:12]
         self.system_prompt = system_prompt or build_system_prompt(
             settings,
@@ -201,7 +203,8 @@ class Agent:
                 )
             except Exception as exc:  # recall is best-effort
                 logger.warning("memory recall failed: %s", exc)
-        run_prompt = f"{self.system_prompt}\n\nNow: {datetime.now():%A %Y-%m-%d %H:%M}"
+        voice_note = VOICE_NOTE if self.open_microphone else ""
+        run_prompt = f"{self.system_prompt}{voice_note}\n\nNow: {datetime.now():%A %Y-%m-%d %H:%M}"
         if memory_note:
             run_prompt += f"\n\n{memory_note}"
 
@@ -258,7 +261,7 @@ class Agent:
                     text=fast.text,
                     duration_ms=duration_ms,
                     model_ms=0,
-                    tools=1,
+                    tools=len(fast.calls),
                 )
                 self.audit.record("run_finished", task_id=task_id, status="ok", fast_path=True)
                 if self.memory is not None:

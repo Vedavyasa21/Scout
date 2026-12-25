@@ -244,3 +244,22 @@ def test_capabilities_and_active_name() -> None:
     )
     assert provider.active_name == "ollama"
     assert provider.capabilities.tool_calling is True
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_failing_fallback_hands_back_to_a_recovered_primary(streaming) -> None:
+    primary = ScriptedProvider("groq", "cloud", fail_before=True, error="HTTP 429")
+    fallback = ScriptedProvider("gemini", "backup")
+    provider = HybridProvider(primary=primary, fallback=fallback, monitor=_monitor(True))
+
+    async def streamed() -> str:
+        turns = [UserTurn("hi")]
+        return "".join(
+            [c.text or "" async for c in provider.stream(system="s", turns=turns, tools=[])]
+        )
+
+    ask = (lambda: asyncio.run(streamed())) if streaming else (lambda: _ask(provider))
+    assert ask() == "backup"
+    primary.fail_before, fallback.fail_before = False, True
+
+    assert ask() == "cloud"  # used to fail for a whole minute

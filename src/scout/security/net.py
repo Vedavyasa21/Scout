@@ -13,6 +13,7 @@ would otherwise expose.
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -48,6 +49,16 @@ class Fetched:
     content_type: str
     body: bytes
     truncated: bool
+    charset: str = ""
+
+    def text(self) -> str:
+        """The body as text, in the encoding the server or the page itself names."""
+        named = re.search(rb"<meta[^>]+charset=[\"']?([\w-]+)", self.body[:2048], re.I)
+        charset = self.charset or (named.group(1).decode("ascii", "ignore") if named else "")
+        try:
+            return self.body.decode(charset or "utf-8", errors="replace")
+        except LookupError:  # an encoding Python does not know
+            return self.body.decode("utf-8", errors="replace")
 
 
 def _is_public(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -147,10 +158,12 @@ def fetch_url(
         ensure_public_url(final_url)
         body = response.read(max_bytes + 1)
         content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        charset = response.headers.get_content_charset() or ""
 
     return Fetched(
         url=final_url,
         content_type=content_type,
         body=body[:max_bytes],
         truncated=len(body) > max_bytes,
+        charset=charset,
     )

@@ -297,3 +297,10 @@ def test_capabilities_report_streaming_and_audio() -> None:
     assert provider.capabilities.streaming is True
     assert provider.capabilities.tool_calling is True
     assert provider.capabilities.audio_input is True
+
+
+def test_only_real_rate_limits_are_called_rate_limits() -> None:
+    from scout.providers.gemini import _friendly_error
+
+    assert "rate limit" not in _friendly_error(Exception("500 in models.generateContent"), "k")
+    assert "rate limit" in _friendly_error(Exception("429 RESOURCE_EXHAUSTED"), "k")

@@ -201,7 +201,7 @@ def _friendly_error(exc: Exception, api_key: str) -> str:
         return "The provider denied access. Verify the key has Gemini API access enabled."
     if "not found" in lowered or "404" in lowered:
         return "The configured model was not found. Check SCOUT_MODEL."
-    if "429" in lowered or "quota" in lowered or "rate" in lowered:
+    if any(sign in lowered for sign in ("429", "quota", "rate limit", "resource_exhausted")):
         return "The provider rate limit or quota was reached. Wait and retry."
     if "timeout" in lowered or "timed out" in lowered:
         return (

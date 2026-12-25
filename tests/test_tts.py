@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
+import pytest
+
 from scout.voice import tts
 
 
@@ -58,3 +62,17 @@ def test_speak_passes_voice_when_specified(monkeypatch) -> None:
     )
     assert tts.speak("Hello there", rate=1, voice="Zira") is True
     assert calls == [("Hello there", 1, "Zira")]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows speech")
+def test_every_character_reaches_the_windows_voice(tmp_path, monkeypatch) -> None:
+    said, run = tmp_path / "said.txt", tts._run_cancellable
+
+    def write_instead(command, **options):
+        script = command[-1].replace("$s.Speak($text)", f"[IO.File]::WriteAllText('{said}',$text)")
+        return run([*command[:-1], script], **options)
+
+    monkeypatch.setattr(tts, "_run_cancellable", write_instead)
+
+    assert tts.speak("That\u2019s \u20b9500 \u2014 \u0c28\u0c2e")  # used to stay silent
+    assert said.read_text(encoding="utf-8") == "That\u2019s \u20b9500 \u2014 \u0c28\u0c2e"

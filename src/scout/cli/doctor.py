@@ -75,6 +75,14 @@ def _check_fallback(settings: Settings) -> Check | None:
     """Confirm the local brain is reachable when a fallback is configured."""
     if not settings.fallback_provider:
         return None
+    if settings.fallback_provider != "ollama":
+        key = settings.groq_key if settings.fallback_provider == "groq" else settings.api_key
+        return Check(
+            "Backup model",
+            OK if key.strip() else WARN,
+            f"{settings.fallback_provider} (cloud) "
+            + ("takes over when the main one fails" if key.strip() else "has no API key"),
+        )
     from scout.connectivity import tcp_probe
 
     parsed = urlparse(settings.ollama_url)
@@ -312,22 +320,20 @@ def _check_api(settings: Settings) -> Check:
         return Check("API round trip", OK, f"model replied: {text[:40] or '(empty)'}")
 
     if settings.fallback_provider:
-        from scout.providers.ollama import OllamaProvider
+        from scout.providers import _build
 
         try:
-            local = OllamaProvider(
-                model=settings.ollama_model, base_url=settings.ollama_url
-            ).verify()
+            backup = _build(settings, settings.fallback_provider).verify()
         except Exception as fallback_error:
             return Check(
                 "API round trip",
                 FAIL,
-                f"cloud failed ({primary_error}); local fallback also failed ({fallback_error})",
+                f"cloud failed ({primary_error}); the backup also failed ({fallback_error})",
             )
         return Check(
             "API round trip",
             WARN,
-            f"cloud failed ({primary_error}); local fallback replied: {local[:40] or '(empty)'}",
+            f"cloud failed ({primary_error}); the backup replied: {backup[:40] or '(empty)'}",
         )
     return Check("API round trip", FAIL, primary_error)
 

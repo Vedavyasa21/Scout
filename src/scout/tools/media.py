@@ -81,12 +81,12 @@ def generate_image(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         return ToolResult(ok=False, error="The prompt is too long; keep it under 2000 characters.")
 
     provider = getattr(ctx.settings, "provider", "gemini").strip().lower()
-    if provider != "gemini":
+    if provider == "ollama":  # chosen to keep everything on this computer
         return ToolResult(
             ok=False,
             error=(
-                "Image generation uses the Gemini key, but the active provider is "
-                f"'{provider}'. Set SCOUT_PROVIDER=gemini to use it."
+                "Image generation uses Gemini in the cloud, but the active provider is "
+                "'ollama'. Set SCOUT_PROVIDER=gemini or groq to use it."
             ),
         )
     try:
@@ -133,7 +133,7 @@ def register(registry: ToolRegistry) -> None:
             description=(
                 "Generate an image from a text prompt with Gemini and save it as a "
                 "PNG/JPEG in Scout's data directory. Returns the file path. Requires "
-                "the Gemini provider and an API key."
+                "a Gemini API key."
             ),
             parameters={
                 "type": "object",

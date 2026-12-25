@@ -76,6 +76,7 @@ _STEP_LABELS = {
     "list_windows": "Checking open windows",
     "window_control": "Window: {action}",
     "set_volume": "Changing the volume",
+    "set_brightness": "Changing the brightness",
     "media_control": "Controlling playback",
     "search_files": "Looking for “{query}”",
     "read_file": "Reading a file",

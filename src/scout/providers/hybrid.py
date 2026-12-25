@@ -110,8 +110,24 @@ class HybridProvider(ModelProvider):
             return self.fallback
         return self.primary
 
-    def _hold_fallback(self) -> None:
-        self._fallback_until = self._clock() + self.fallback_hold_seconds
+    def _brains(self) -> list[ModelProvider]:
+        """The brains to try for one reply, best first."""
+        first = self._choose()
+        if self.fallback is None:
+            return [first]
+        if first is self.primary:
+            return [self.primary, self.fallback]
+        # Held on the fallback although online: the primary may have recovered by now.
+        return [first, self.primary] if self.monitor.is_online() else [first]
+
+    def _note_failure(self, source: ModelProvider, exc: ProviderError) -> None:
+        if source is not self.primary:
+            self._fallback_until = 0.0
+        elif self.fallback is not None:
+            if _is_connectivity_failure(exc):
+                self.monitor.mark_offline()
+            self._fallback_until = self._clock() + self.fallback_hold_seconds
+        logger.warning("%s failed: %s", source.name, exc)
 
     def complete(
         self,
@@ -120,17 +136,15 @@ class HybridProvider(ModelProvider):
         turns: Sequence[Turn],
         tools: Sequence[dict[str, Any]],
     ) -> ProviderReply:
-        source = self._choose()
-        try:
-            return source.complete(system=system, turns=turns, tools=tools)
-        except ProviderError as exc:
-            if source is not self.primary or self.fallback is None:
-                raise
-            if _is_connectivity_failure(exc):
-                self.monitor.mark_offline()
-            self._hold_fallback()
-            logger.warning("cloud brain failed (%s); using the local fallback", exc)
-            return self.fallback.complete(system=system, turns=turns, tools=tools)
+        brains = self._brains()
+        for source in brains:
+            try:
+                return source.complete(system=system, turns=turns, tools=tools)
+            except ProviderError as exc:
+                self._note_failure(source, exc)
+                if source is brains[-1]:
+                    raise
+        raise ProviderError("No model is configured.")  # pragma: no cover
 
     async def stream(
         self,
@@ -139,25 +153,19 @@ class HybridProvider(ModelProvider):
         turns: Sequence[Turn],
         tools: Sequence[dict[str, Any]],
     ) -> AsyncIterator[ProviderChunk]:
-        source = self._choose()
-        emitted = False
-        try:
-            async for chunk in source.stream(system=system, turns=turns, tools=tools):
-                emitted = True
-                yield chunk
-            return
-        except ProviderError as exc:
-            if source is not self.primary or self.fallback is None:
-                raise
-            if _is_connectivity_failure(exc):
-                self.monitor.mark_offline()
-            self._hold_fallback()
-            logger.warning("cloud stream failed (%s); using the local fallback", exc)
-            if emitted:
+        brains = self._brains()
+        for source in brains:
+            emitted = False
+            try:
+                async for chunk in source.stream(system=system, turns=turns, tools=tools):
+                    emitted = True
+                    yield chunk
+                return
+            except ProviderError as exc:
+                self._note_failure(source, exc)
                 # Partial output already reached the UI; do not duplicate it.
-                raise
-        async for chunk in self.fallback.stream(system=system, turns=turns, tools=tools):
-            yield chunk
+                if emitted or source is brains[-1]:
+                    raise
 
     def transcribe_audio(self, data: bytes, *, mime_type: str = "audio/wav") -> str:
         from scout.providers.groq import NoSpeechError

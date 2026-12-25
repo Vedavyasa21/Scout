@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from urllib.error import HTTPError
 
 import pytest
@@ -270,3 +271,42 @@ def test_tool_schemas_keep_an_argument_named_like_a_keyword() -> None:
     assert _slim(schema) == {
         "type": "object", "required": ["maximum"], "properties": {"maximum": {"type": "integer"}}
     }  # fmt: skip
+
+
+def test_a_limited_model_is_skipped_until_its_limit_resets(monkeypatch) -> None:
+    limited = ProviderError("Groq refused.")
+    limited.status, limited.detail = 429, "Please try again in 1h2m3.5s."
+    answer = {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}
+    provider, used = _scripted(monkeypatch, [limited, answer, answer, answer])
+
+    def ask() -> None:
+        provider.complete(system="s", turns=[UserTurn(text="x")], tools=[])
+
+    ask()
+    ask()
+    assert used == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "openai/gpt-oss-120b"]
+    provider._limited_until["openai/gpt-oss-20b"] = 0.0  # the limit has reset
+    ask()
+    assert used[-1] == "openai/gpt-oss-20b"
+
+
+def test_when_every_model_is_limited_the_soonest_is_tried(monkeypatch) -> None:
+    from scout.providers.groq import CHAT_STAND_INS
+
+    answer = {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}
+    provider, used = _scripted(monkeypatch, [answer])
+    later = time.monotonic() + 100
+    provider._limited_until = {model: later + i for i, model in enumerate(CHAT_STAND_INS)}
+
+    provider.complete(system="s", turns=[UserTurn(text="x")], tools=[])
+
+    assert used == [CHAT_STAND_INS[0]]
+
+
+@pytest.mark.parametrize(
+    ("said", "seconds"), [("6.9s", 6.9), ("250ms", 0.25), ("7m12s", 432), ("1h2m3s", 3723)]
+)
+def test_rate_limit_waits_are_understood(said, seconds) -> None:
+    from scout.providers.groq import _limit_wait
+
+    assert _limit_wait(f"Rate limit reached. Please try again in {said}.") == seconds

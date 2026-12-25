@@ -131,3 +131,24 @@ def test_search_files_prefers_shallower_matches_first(workspace: Path, settings)
     result = search_files({"query": "report", "max_results": 1}, _ctx(settings))
     assert result.ok
     assert [m["name"] for m in result.data["matches"]] == ["report-top.txt"]
+
+
+def test_process_list_measures_the_cpu(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from scout.tools import system
+
+    def process(pid, name, cpu):
+        info = {"pid": pid, "name": name, "cpu_percent": cpu, "memory_percent": 1.0}
+        return SimpleNamespace(info=info)
+
+    readings = [
+        [process(0, "System Idle Process", 0.0), process(7, "busy.exe", 0.0)],
+        [process(0, "System Idle Process", 700.0), process(7, "busy.exe", 100.0)],
+    ]
+    monkeypatch.setattr(system.psutil, "process_iter", lambda _fields: iter(readings.pop(0)))
+    monkeypatch.setattr(system.psutil, "cpu_count", lambda: 8)
+
+    listed = system.list_processes({"sort_by": "cpu"}, None).data["processes"]
+
+    assert [(row["name"], row["cpu_percent"]) for row in listed] == [("busy.exe", 12.5)]
