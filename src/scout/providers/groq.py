@@ -42,6 +42,8 @@ DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 MAX_ERROR_BODY = 500
 MAX_RESPONSE_BYTES = 4_000_000
 MAX_LIMIT_SKIP_SECONDS = 600.0  # daily limits free up bit by bit, so look again now and then
+# Model -> when its rate limit resets. Shared: every recording gets a new provider object.
+_LIMITED_UNTIL: dict[str, float] = {}
 
 
 def _redacted(exc: Exception, api_key: str) -> str:
@@ -250,7 +252,6 @@ class GroqProvider(ModelProvider):
         self.stt_language = stt_language
         self.base_url = base_url.rstrip("/")
         self.max_retries = max_retries
-        self._limited_until: dict[str, float] = {}  # model -> when its rate limit resets
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -270,8 +271,8 @@ class GroqProvider(ModelProvider):
         models = [model, *(m for m in stand_ins if m != model)] if model in stand_ins else [model]
         now = time.monotonic()
         # A limited model only answers "wait": skip it until its limit resets.
-        ready = [m for m in models if self._limited_until.get(m, 0.0) <= now]
-        models = ready or [min(models, key=lambda m: self._limited_until[m])]
+        ready = [m for m in models if _LIMITED_UNTIL.get(m, 0.0) <= now]
+        models = ready or [min(models, key=lambda m: _LIMITED_UNTIL[m])]
         for candidate in models:
             last = candidate is models[-1]
             try:
@@ -281,7 +282,7 @@ class GroqProvider(ModelProvider):
                 limited = getattr(exc, "status", 0) == 429
                 if limited:
                     wait = min(_limit_wait(detail) or 5.0, MAX_LIMIT_SKIP_SECONDS)
-                    self._limited_until[candidate] = time.monotonic() + wait
+                    _LIMITED_UNTIL[candidate] = time.monotonic() + wait
                 # A garbled tool call is the model's slip: another one usually gets it right.
                 if last or not (limited or "parse tool call arguments" in detail):
                     raise

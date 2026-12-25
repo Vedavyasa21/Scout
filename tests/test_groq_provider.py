@@ -18,6 +18,7 @@ from scout.providers import (
     UserTurn,
     create_provider,
 )
+from scout.providers import groq as groq_module
 from scout.providers.groq import GroqProvider, _to_messages
 
 
@@ -285,7 +286,7 @@ def test_a_limited_model_is_skipped_until_its_limit_resets(monkeypatch) -> None:
     ask()
     ask()
     assert used == ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "openai/gpt-oss-120b"]
-    provider._limited_until["openai/gpt-oss-20b"] = 0.0  # the limit has reset
+    groq_module._LIMITED_UNTIL["openai/gpt-oss-20b"] = 0.0  # the limit has reset
     ask()
     assert used[-1] == "openai/gpt-oss-20b"
 
@@ -296,7 +297,7 @@ def test_when_every_model_is_limited_the_soonest_is_tried(monkeypatch) -> None:
     answer = {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}
     provider, used = _scripted(monkeypatch, [answer])
     later = time.monotonic() + 100
-    provider._limited_until = {model: later + i for i, model in enumerate(CHAT_STAND_INS)}
+    groq_module._LIMITED_UNTIL.update({m: later + i for i, m in enumerate(CHAT_STAND_INS)})
 
     provider.complete(system="s", turns=[UserTurn(text="x")], tools=[])
 
@@ -310,3 +311,28 @@ def test_rate_limit_waits_are_understood(said, seconds) -> None:
     from scout.providers.groq import _limit_wait
 
     assert _limit_wait(f"Rate limit reached. Please try again in {said}.") == seconds
+
+
+def test_speech_remembers_a_limited_whisper_model_between_recordings(settings, monkeypatch) -> None:
+    from scout.voice import Recording, service
+
+    asked: list[str] = []
+
+    def fake_request(self, request, *, wait_on_limit=True):
+        model = "turbo" if b"whisper-large-v3-turbo" in request.data else "large"
+        asked.append(model)
+        if model == "large":
+            limited = ProviderError("Groq refused.")
+            limited.status, limited.detail = 429, "Please try again in 9m0s."
+            raise limited
+        return {"text": "open chrome"}
+
+    monkeypatch.setattr(GroqProvider, "_request", fake_request)
+    monkeypatch.setattr(service, "voice_provider_from_settings", lambda _settings: None)
+    spoken = settings.model_copy(update={"stt_provider": "groq", "groq_api_key": "k"})
+    recording = Recording(wav=b"RIFF", duration=1.0)
+
+    for _ in range(2):
+        assert service.transcribe_recording(spoken, object(), recording) == "open chrome"
+
+    assert asked == ["large", "turbo", "turbo"]

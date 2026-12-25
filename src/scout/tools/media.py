@@ -99,6 +99,8 @@ def generate_image(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         data, mime_type = _generate_image_bytes(prompt, model=model, api_key=api_key)
     except Exception as exc:
         message = redact_secrets(str(exc), [api_key])
+        if "resource_exhausted" in message.lower():
+            message = "your Gemini plan has no image quota left right now."
         return ToolResult(ok=False, error=f"Image generation failed: {message}")
 
     if not data:
