@@ -62,7 +62,7 @@ class PermissionDeniedError(ToolError):
 
 # Actions that delete, run or send something. They are asked about every time, even
 # with full access, because overheard speech can start a task.
-_ALWAYS_ASK = frozenset({"delete_path", "run_command", "gmail_send"})
+_ALWAYS_ASK = frozenset({"delete_path", "run_command", "gmail_send", "calendar_cancel"})
 _INPUT_TOOLS = frozenset({"type_text", "press_keys", "click_element"})
 _RISKY_BUTTON = re.compile(
     r"\b(send|post|publish|delete|remove|erase|uninstall|format|empty|reset|buy|pay|"

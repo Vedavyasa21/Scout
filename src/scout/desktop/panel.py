@@ -83,6 +83,8 @@ _STEP_LABELS = {
     "write_file": "Writing a file",
     "run_command": "Running a command",
     "delete_path": "Deleting {path}",
+    "calendar_cancel": "Cancelling “{title}”",
+    "gmail_read": "Reading an email",
     "remember": "Saving that to memory",
     "recall": "Checking memory",
     "set_reminder": "Setting a reminder",

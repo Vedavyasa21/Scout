@@ -27,9 +27,11 @@ function doPost(e) {
     var result;
     switch (action) {
       case 'gmail_search': result = gmailSearch(body.query, body.max_results); break;
+      case 'gmail_read': result = gmailRead(body.thread_id); break;
       case 'gmail_send': result = gmailSend(body.to, body.subject, body.body); break;
       case 'calendar_list': result = calendarList(body.days, body.max_results); break;
       case 'calendar_create': result = calendarCreate(body.title, body.start, body.end, body.description); break;
+      case 'calendar_cancel': result = calendarCancel(body.event_id, body.start); break;
       case 'drive_search': result = driveSearch(body.query, body.max_results); break;
       case 'docs_read': result = docsRead(body.document_id); break;
       case 'docs_append': result = docsAppend(body.document_id, body.text); break;
@@ -85,6 +87,35 @@ function gmailSearch(query, maxResults) {
   });
 }
 
+// The newest messages of a conversation, within a budget the model can read.
+function gmailRead(threadId) {
+  var thread = GmailApp.getThreadById(String(threadId || ''));
+  if (!thread) throw new Error('No email with that thread_id; use gmail_search first');
+  var all = thread.getMessages();
+  var budget = 8000;
+  var messages = [];
+  for (var i = all.length - 1; i >= 0 && messages.length < 5 && budget > 0; i--) {
+    var body = all[i].getPlainBody().replace(/\r/g, '');
+    if (i > 0) body = body.replace(/^>.*$/gm, ''); // quotes of the earlier messages
+    body = body.replace(/\n\s*\n\s*\n/g, '\n\n').trim();
+    messages.unshift({
+      from: all[i].getFrom(),
+      to: all[i].getTo(),
+      date: localTime(all[i].getDate()),
+      body: body.slice(0, budget),
+      cut: body.length > budget,
+      attachments: all[i].getAttachments({ includeInlineImages: false })
+        .map(function (file) { return file.getName(); })
+    });
+    budget -= body.length;
+  }
+  return {
+    subject: thread.getFirstMessageSubject(),
+    total_messages: all.length,
+    messages: messages
+  };
+}
+
 function gmailSend(to, subject, body) {
   if (!to || !subject || !body) throw new Error('to, subject and body are required');
   GmailApp.sendEmail(to, subject, body);
@@ -130,6 +161,21 @@ function calendarCreate(title, start, end, description) {
     start: localTime(event.getStartTime()),
     end: localTime(event.getEndTime())
   };
+}
+
+// All days of a repeating event share one id, so the start picks the day to cancel.
+function calendarCancel(eventId, start) {
+  var time = new Date(start).getTime();
+  if (!eventId || isNaN(time)) throw new Error('event_id and start are required');
+  var near = CalendarApp.getDefaultCalendar()
+    .getEvents(new Date(time - 60000), new Date(time + 60000));
+  var found = near.filter(function (event) {
+    return event.getId() === eventId && Math.abs(event.getStartTime().getTime() - time) < 60000;
+  })[0];
+  if (!found) throw new Error('No such event at that time; use calendar_list first');
+  var title = found.getTitle();
+  found.deleteEvent();
+  return { cancelled: true, title: title, start: localTime(new Date(time)) };
 }
 
 // ------------------------------------------------------------------ Drive
